@@ -20,6 +20,7 @@ logger = logging.getLogger("sonarcad.refstore")
 
 STATUSES = ("pending", "active", "disabled")
 SOURCE_TYPES = ("catalog_import", "manual_upload", "deposit")  # deposit=T16.3 激活（ADR-015 v1.1 §9）
+KINDS = ("script", "recipe")  # 条目类型（T19.5，ADR-019 决策 1/4）：V22 列
 REF_ID_RE = r"^[a-z0-9][a-z0-9_-]{0,126}$"
 
 # PATCH 可写字段白名单（id/版本/哈希/对象引用/来源不可改——内容变更走新版本）
@@ -108,19 +109,24 @@ def insert_row(
     source_type: str,
     source_note: str | None,
     created_by: str | None,
+    kind: str = "script",
+    validation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if status not in STATUSES:
         raise ValueError(f"非法状态: {status}（只允许 {'|'.join(STATUSES)}）")
     if source_type not in SOURCE_TYPES:
         raise ValueError(f"非法来源类型: {source_type}（只允许 {'|'.join(SOURCE_TYPES)}）")
+    if kind not in KINDS:
+        raise ValueError(f"非法条目类型: {kind}（只允许 {'|'.join(KINDS)}）")
     with _connect() as conn, conn.cursor() as cur:
         cur.execute(
             "INSERT INTO ref_scripts (ref_id, version, file_name, title, description, domain, "
             "domain_rules, sonar_types, keywords, bucket, object_key, content_sha256, status, "
-            "source_type, source_note, created_by) "
+            "source_type, source_note, created_by, kind, validation) "
             "VALUES (%(ref_id)s, %(version)s, %(file_name)s, %(title)s, %(description)s, %(domain)s, "
             "%(domain_rules)s, %(sonar_types)s, %(keywords)s, %(bucket)s, %(object_key)s, "
-            "%(content_sha256)s, %(status)s, %(source_type)s, %(source_note)s, %(created_by)s) "
+            "%(content_sha256)s, %(status)s, %(source_type)s, %(source_note)s, %(created_by)s, "
+            "%(kind)s, %(validation)s) "
             "RETURNING *",
             {
                 "ref_id": ref_id, "version": version, "file_name": file_name, "title": title,
@@ -128,8 +134,21 @@ def insert_row(
                 "sonar_types": _json_list(sonar_types), "keywords": _json_list(keywords),
                 "bucket": bucket, "object_key": object_key, "content_sha256": content_sha256,
                 "status": status, "source_type": source_type, "source_note": source_note,
-                "created_by": created_by,
+                "created_by": created_by, "kind": kind, "validation": _json_list(validation),
             },
+        )
+        return _normalize(cur.fetchone())
+
+
+def set_validation(row_id: str, report: dict[str, Any]) -> dict[str, Any] | None:
+    """写入自动验证报告（T19.5：上传即验证起草，jsonb 列；report 由验证器定义结构）。
+
+    独立于 update_meta——验证报告属机器写入而非人工元数据编辑，绕开白名单。"""
+    with _connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "UPDATE ref_scripts SET validation = %s, updated_at = now() "
+            "WHERE id = %s RETURNING *",
+            (_json_list(report), row_id),
         )
         return _normalize(cur.fetchone())
 

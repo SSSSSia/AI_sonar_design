@@ -495,6 +495,52 @@ def kb_extract_task(self, doc_id: str, entity_types: list[str] | None = None) ->
     return {"doc_id": doc_id, "extractions": n}
 
 
+@shared_task(bind=True, name="sonarcad.ref_validate", max_retries=0)
+def ref_validate_task(self, record_id: str) -> dict:
+    """范例上传自动验证（T19.5，ADR-019 决策 4）：script=沙箱重放+连通必检+几何实测；
+    recipe=参数族抽样验证（sample_validate_source）。报告写 ref_scripts.validation jsonb
+    （running→passed/failed），人工 confirm 时作为入库裁决证据（A-11 不变——验证不达标
+    不拦截 confirm，只让证据在人工面前）。
+    重试为 0：验证失败如实写 failed 报告（A-16），重试只会重复同样输出。"""
+    from cad_engine import quality, recipe, sandbox
+    from storage import object_store, ref_store
+
+    row = ref_store.get_row(record_id)
+    if row is None:
+        raise RuntimeError(f"范例登记不存在: {record_id}")
+    kind = str(row.get("kind") or "script")
+    try:
+        content = object_store.download_text(row["bucket"], row["object_key"])
+        if kind == "recipe":
+            report = recipe.sample_validate_source(content, origin=str(row["ref_id"]))
+            report.update({"kind": "recipe",
+                           "status": "passed" if report.get("all_pass") else "failed"})
+        else:
+            replay = sandbox.run_in_subprocess(content, time_limit_s=120)
+            entry: dict[str, Any] = {"kind": "script",
+                                     "sandbox_ok": bool(replay.get("ok")),
+                                     "auto_exported": bool(replay.get("auto_exported"))}
+            if replay.get("ok") and replay.get("step_files"):
+                conn = quality.check_connectivity(replay["step_files"][0])
+                meas = quality.measure_step(replay["step_files"][0])
+                entry["connectivity"] = {k: conn.get(k) for k in
+                                         ("solids", "valid", "components", "connected",
+                                          "min_pair_overlap_ratio")}
+                entry["measure"] = {k: meas.get(k) for k in
+                                    ("overall_bbox_mm", "overall_volume_mm3", "part_count")}
+                entry["pass"] = bool(conn.get("connected") is True and conn.get("valid"))
+            else:
+                entry["pass"] = False
+                entry["error"] = str(replay.get("error") or "未产出 STEP")[:200]
+            report = {**entry, "status": "passed" if entry.get("pass") else "failed"}
+    except Exception as exc:  # noqa: BLE001 - 验证器自身异常如实落 failed 报告（A-16）
+        report = {"status": "failed", "kind": kind, "error": f"{type(exc).__name__}: {exc}"[:200]}
+    updated = ref_store.set_validation(record_id, report) or {}
+    logger.info("ref_validate 完成 %s: status=%s", record_id, report.get("status"))
+    return {"record_id": record_id, "status": report.get("status"),
+            "validation": updated.get("validation")}
+
+
 @shared_task(bind=True, name="sonarcad.kb_build", max_retries=TASK_MAX_RETRIES)
 def kb_build_task(self, doc_ids: list[str] | None = None) -> dict:
     """KB 索引异步构建（T3.2，§6 ⑤）：向量层/图谱层/语料层逐层如实构建。

@@ -116,6 +116,7 @@ celery_app.conf.update(
         {"sonarcad.a4": {"queue": "sonarcad.a4"}},
         {"sonarcad.a5": {"queue": "sonarcad.a5"}},
         {"sonarcad.kb_build": {"queue": "sonarcad.kb"}},
+        {"sonarcad.ref_validate": {"queue": "sonarcad.kb"}},  # T19.5 上传自动验证（复用 kb 队列）
         {"sonarcad.*": {"queue": "sonarcad.echo"}},
     ],
     task_acks_late=True,                      # 执行成功才 ack，崩溃不丢任务

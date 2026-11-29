@@ -128,15 +128,22 @@ def _check_bbox(bbox_mm, expected: dict | None, tol: float) -> tuple[bool, str]:
 
 def sample_validate(recipe_path, time_limit_s: int = 180,
                     samples: list[dict] | None = None) -> dict[str, Any]:
-    """ADR-019 §4 判据 1 执行体：逐采样组「沙箱执行+连通必检+几何实测+bbox 声明比对」。
+    """按路径验证（本地 CLI 入口）；源级入口见 sample_validate_source（T19.5 上传工装复用）。"""
+    source, _schema, module_samples = load_recipe(recipe_path)
+    return sample_validate_source(source, origin=str(recipe_path), time_limit_s=time_limit_s,
+                                  samples=samples if samples is not None else module_samples)
+
+
+def sample_validate_source(source: str, origin: str = "<recipe>", time_limit_s: int = 180,
+                           samples: list[dict] | None = None) -> dict[str, Any]:
+    """ADR-019 §4 判据 1 执行体（源级）：逐采样组「沙箱执行+连通必检+几何实测+bbox 声明比对」。
 
     每组 pass = sandbox_ok ∧ connected=True ∧ valid ∧ solids=声明值 ∧ bbox ±容差；
-    未声明 SAMPLES → all_pass=False 如实（无可验证采样组不造通过）。
-    T19.5 上传工装复用本函数做 recipe 验证起草。"""
-    source, _schema, module_samples = load_recipe(recipe_path)
+    samples 缺省取配方内声明 SAMPLES（为空 → all_pass=False 如实，无可验证采样组不造通过）。"""
+    schema, module_samples = parse_recipe(source, origin=origin)
     use_samples = samples if samples is not None else module_samples
     if not use_samples:
-        return {"recipe": str(recipe_path), "all_pass": False,
+        return {"recipe": origin, "all_pass": False,
                 "reason": "配方未声明 SAMPLES（无可验证采样组，不造通过）", "samples": []}
     out_samples: list[dict] = []
     for s in use_samples:
@@ -172,7 +179,7 @@ def sample_validate(recipe_path, time_limit_s: int = 180,
                                    "expected": s.get("expected_solids", 1), "got": conn.get("solids")}
         out_samples.append(rec)
     return {
-        "recipe": str(recipe_path),
+        "recipe": origin,
         "all_pass": all(bool(s.get("pass")) for s in out_samples),
         "validated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "samples": out_samples,

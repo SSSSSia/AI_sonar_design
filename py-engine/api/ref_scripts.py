@@ -130,9 +130,14 @@ def upload_reference(
     domain_rules: str | None = Form(None),
     sonar_types: list[str] = Form(default=[]),
     keywords: list[str] = Form(default=[]),
+    kind: str = Form("script"),
     user: str = Depends(require_admin),
 ) -> dict[str, Any]:
-    """上传登记：sha256(文本 utf-8)（与检索文件源同口径）→ MinIO ref-scripts 桶 → pending 待确认。"""
+    """上传登记：sha256(文本 utf-8)（与检索文件源同口径）→ MinIO ref-scripts 桶 → pending 待确认。
+
+    T19.5（ADR-019 决策 4）：kind=script|recipe（V22 列）；登记即异步自动验证
+    （sonarcad.ref_validate：script=沙箱重放+连通性+几何实测，recipe=参数族抽样），
+    报告落 validation jsonb（running→passed/failed）——confirm 时人工面前有证据（A-11）。"""
     filename = Path(file.filename or "unnamed").name
     if not filename.endswith(".py"):
         raise HTTPException(status_code=400, detail="范例脚本须为 .py 文件")
@@ -157,6 +162,8 @@ def upload_reference(
 
     from app_config import BUCKET_REF_SCRIPTS
 
+    if kind not in ref_store.KINDS:
+        raise HTTPException(status_code=400, detail=f"kind 只允许 {'|'.join(ref_store.KINDS)}")
     version = ref_store.next_version(rid)
     object_key = f"{rid}/v{version}/{filename}"
     object_store.upload_bytes(data, BUCKET_REF_SCRIPTS, object_key, content_type="text/x-python")
@@ -166,14 +173,28 @@ def upload_reference(
             domain=domain, domain_rules=domain_rules, sonar_types=list(sonar_types),
             keywords=list(keywords), bucket=BUCKET_REF_SCRIPTS, object_key=object_key,
             content_sha256=sha, status="pending", source_type="manual_upload",
-            source_note=f"上传登记（原文件名 {filename}）", created_by=user,
+            source_note=f"上传登记（原文件名 {filename}）", created_by=user, kind=kind,
         )
     except Exception as exc:
         if exc.__class__.__name__ == "UniqueViolation":
             raise HTTPException(status_code=409, detail="并发登记冲突（版本号已被占用），请重试") from exc
         raise _resolve_row_error(exc) from exc
-    logger.info("范例脚本已登记 %s v%s（pending）by %s", rid, version, user)
-    return {"row": row}
+    # T19.5：登记即异步自动验证（报告 running→passed/failed 落 validation jsonb）
+    row = ref_store.set_validation(row["id"], {"status": "running", "kind": kind}) or row
+    dispatched = True
+    try:
+        from worker.tasks import ref_validate_task
+
+        ref_validate_task.delay(row["id"])
+    except Exception as exc:  # noqa: BLE001 - 派发失败如实降级（报告置 failed，可重传触发）
+        logger.warning("ref_validate 派发失败 %s: %s", rid, exc)
+        row = ref_store.set_validation(
+            row["id"], {"status": "failed", "kind": kind,
+                        "error": f"验证任务派发失败: {exc}"[:200]}) or row
+        dispatched = False
+    logger.info("范例脚本已登记 %s v%s（pending，kind=%s，验证%s）by %s",
+                rid, version, kind, "已派发" if dispatched else "派发失败", user)
+    return {"row": row, "validation_dispatched": dispatched}
 
 
 # ----------------------------------------------------------------------
