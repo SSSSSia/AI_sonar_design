@@ -240,6 +240,12 @@ def test_ir3_t160_reference_used_forms() -> None:
         "used": True, "ref_id": "x", "file": "x.py", "sha256": "b" * 64,
         "match_grade": "weak_keyword", "generation_source": "fresh_llm",
     }))
+    # used=true：配方确定性执行来源（T19.2，ADR-019 决策 1 枚举加值；无 prompt 字段合法）
+    _validate(schema, dict(base, reference_used={
+        "used": True, "ref_id": "towfish-recipe", "file": "towfish_recipe.py",
+        "sha256": "c" * 64, "match_grade": "type_matched",
+        "generation_source": "deterministic_recipe",
+    }))
     # used=true 缺必填（sha256）非法（if/then 约束）
     with pytest.raises(Exception):
         _validate(schema, dict(base, reference_used={

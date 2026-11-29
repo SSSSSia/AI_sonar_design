@@ -41,11 +41,11 @@ def _iso() -> str:
 
 
 def _db_row(version: int = 1, content: str = SCRIPT_V1, rid: str = "towed_array_system_twin",
-            file_name: str = "towed_array_system_twin.py") -> dict:
+            file_name: str = "towed_array_system_twin.py", kind: str = "script") -> dict:
     return {
         "id": str(uuid_mod.uuid4()), "ref_id": rid, "version": version, "file_name": file_name,
         "title": None, "description": "db 源单测", "domain": "towed_array",
-        "domain_rules": "towed_array_v1", "sonar_types": ["拖曳线列阵声呐"],
+        "domain_rules": "towed_array_v1", "kind": kind, "sonar_types": ["拖曳线列阵声呐"],
         "keywords": ["水听器", "拖曳阵"], "bucket": "ref-scripts",
         "object_key": f"{rid}/v{version}/{file_name}", "content_sha256": _sha(content),
         "status": "active", "source_type": "catalog_import", "source_note": None,
@@ -107,6 +107,31 @@ def test_db_source_hit_fields(db):
     assert match["grade"] == "type_matched"
     assert match["domain"] == "towed_array"
     assert svc.last_reason is None
+
+
+def test_db_source_kind_passthrough_and_recipe_hit(db):
+    """T19.2（ADR-019 决策 1）：kind 列透传 match——script 行缺省透传、recipe 行如实透传
+    （agent 配方分支的判据前置）。"""
+    from cad_engine.reference import CodeSearchService
+
+    db.rows = [_db_row(version=1)]
+    svc = CodeSearchService()
+    _, match = svc.select_reference(DOC)
+    assert match["kind"] == "script"  # 旧行无 kind 值 → 默认透传 script
+
+    recipe_src = (Path(__file__).resolve().parents[2] / "scripts" / "recipes"
+                  / "towfish_recipe.py").read_text(encoding="utf-8")
+    row = _db_row(version=2, content=recipe_src, rid="towfish-recipe",
+                  file_name="towfish_recipe.py", kind="recipe")
+    row["sonar_types"] = ["侧扫声呐", "side scan sonar", "拖鱼"]
+    row["keywords"] = ["拖鱼", "侧扫"]
+    db.rows = [row]
+    svc2 = CodeSearchService()
+    content, match2 = svc2.select_reference("# 侧扫声呐拖鱼 CAD 设计文档\n圆柱耐压段两端截锥")
+    assert match2 is not None and match2["kind"] == "recipe"
+    assert match2["ref_id"] == "towfish-recipe"
+    assert match2["catalog_version"] == "ref-scripts@v2"
+    assert "PARAM_SCHEMA" in content  # 内容=配方源文本（db MinIO 替身同快照）
 
 
 def test_disable_stops_injection_hot_reload(db):

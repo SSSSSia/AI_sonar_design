@@ -42,7 +42,7 @@ from agents.a3_cad.prompts import (
 )
 import app_config as _cfg
 from app_config import A3_LEGACY_MAPPING, CAD_GEO_LINK_TOL_PCT, CAD_INSPECT_TIMEOUT_S, REF_CODE_DIR
-from cad_engine import sandbox, validators
+from cad_engine import recipe, sandbox, validators
 from cad_engine.reference import CodeSearchService, strip_markdown
 from cad_engine.vision_check import run_vision_check
 from ir_contract import validate_ir
@@ -135,17 +135,23 @@ class A3Agent:
             script = cached["script"]
         else:
             _gen_fresh = True  # 未命中分支：本轮生成是新采样（沙箱一次通过后才写缓存，见 Step 3 后）
-            script = self._generate(design_doc, ir2.get("parameters", []), ref_code, domain)
-            gen_meta = {
-                "ref": match_info,
-                "ref_reason": self._ref_service.last_reason,
-                "generation_source": "fresh_llm",
-                "domain": domain,
-                "prompt_version": PROMPT_VERSION,
-                "rules_version": validators.DOMAIN_RULES_VERSION,
-                "provider_tag": provider_tag,
-                "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            }
+            if match_info and match_info.get("kind") == "recipe":
+                # kind=recipe 命中（T19.2，ADR-019 决策 1）：参数覆盖校验→拼接式单文件
+                # 确定性执行——零 LLM 生成，几何 by construction；validate/sandbox/fix/
+                # 缓存语义照旧（Step 2/3 不区分来源）
+                script, gen_meta = self._build_from_recipe(ref_code, match_info, ir2, domain)
+            else:
+                script = self._generate(design_doc, ir2.get("parameters", []), ref_code, domain)
+                gen_meta = {
+                    "ref": match_info,
+                    "ref_reason": self._ref_service.last_reason,
+                    "generation_source": "fresh_llm",
+                    "domain": domain,
+                    "prompt_version": PROMPT_VERSION,
+                    "rules_version": validators.DOMAIN_RULES_VERSION,
+                    "provider_tag": provider_tag,
+                    "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
         if _m:
             _m.observe_a3_codegen(time.perf_counter() - t_gen)
 
@@ -199,6 +205,34 @@ class A3Agent:
             vision_check = run_vision_check(session_id, str(step_file))
         return self._build_ir3(script, step_ref, script_ref, ir2, step_file, fix_round, gen_meta,
                                vision_check=vision_check)
+
+    # ------------------------------------------------------------------
+    def _build_from_recipe(self, recipe_source: str, match_info: dict[str, Any],
+                           ir2: dict[str, Any],
+                           domain: str | None) -> tuple[str, dict[str, Any]]:
+        """kind=recipe 条目 → 确定性构建脚本（T19.2，ADR-019 决策 1）。
+
+        select_reference 返回的 ref_code 即配方源文本（db/file 双源同快照，A0-1）；
+        参数覆盖校验缺参即 raise（缺失清单全文，绝不猜值 A-08/A-16）——gate1 覆盖核对
+        （T19.3）就位前此处是诚实兜底；gen_meta 省略 prompt/rules/provider 字段（无
+        prompt/LLM 参与，A-16 不造值）。"""
+        schema, _samples = recipe.parse_recipe(
+            recipe_source, origin=str(match_info.get("ref_id") or "recipe"))
+        bound, missing = recipe.check_coverage(schema, ir2.get("parameters") or [])
+        if missing:
+            raise RuntimeError(
+                f"配方参数覆盖不足（缺参不猜值，A-08/A-16）——配方 {match_info.get('ref_id')} 缺失: "
+                + "; ".join(missing)
+            )
+        script = recipe.build_runner_source(recipe_source, bound)
+        gen_meta = {
+            "ref": match_info,
+            "ref_reason": self._ref_service.last_reason,
+            "generation_source": "deterministic_recipe",
+            "domain": domain,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        return script, gen_meta
 
     # ------------------------------------------------------------------
     def _inspect_step(self, step_local_path: str) -> dict[str, Any] | None:

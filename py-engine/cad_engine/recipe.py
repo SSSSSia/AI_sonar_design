@@ -22,15 +22,14 @@ from typing import Any
 from cad_engine import quality, sandbox
 
 
-def load_recipe(path) -> tuple[str, dict[str, Any], list[dict]]:
-    """读配方文件 →（源码, PARAM_SCHEMA, SAMPLES）。
+def parse_recipe(source: str, origin: str = "<recipe>") -> tuple[dict[str, Any], list[dict]]:
+    """解析配方源文本 →（PARAM_SCHEMA, SAMPLES）（T19.2：agent 拿到的是 db/file 双源
+    同快照文本，需源级入口；load_recipe 复用本函数）。
 
     进程内 exec 仅取模块常量与函数定义（import 开销除外，无 OCCT 构造——构造只发生在
-    沙箱子进程）；缺 PARAM_SCHEMA.required 或 build() 即 ValueError（A-16 不造空契约）。
-    """
-    source = Path(path).read_text(encoding="utf-8")
+    沙箱子进程）；缺 PARAM_SCHEMA.required 或 build() 即 ValueError（A-16 不造空契约）。"""
     namespace: dict[str, Any] = {"__name__": "recipe_module"}
-    exec(compile(source, str(path), "exec"), namespace)  # noqa: S102 - 受信配方（入库须人工 confirm，A-11）
+    exec(compile(source, origin, "exec"), namespace)  # noqa: S102 - 受信配方（入库须人工 confirm，A-11）
     schema = namespace.get("PARAM_SCHEMA")
     if not isinstance(schema, dict) or not schema.get("required"):
         raise ValueError("配方缺少 PARAM_SCHEMA.required 声明（A-16 不造空契约）")
@@ -39,7 +38,14 @@ def load_recipe(path) -> tuple[str, dict[str, Any], list[dict]]:
     samples = namespace.get("SAMPLES")
     if samples is not None and not isinstance(samples, list):
         raise ValueError("配方 SAMPLES 必须为 list[dict]")
-    return source, schema, list(samples or [])
+    return schema, list(samples or [])
+
+
+def load_recipe(path) -> tuple[str, dict[str, Any], list[dict]]:
+    """读配方文件 →（源码, PARAM_SCHEMA, SAMPLES）。"""
+    source = Path(path).read_text(encoding="utf-8")
+    schema, samples = parse_recipe(source, origin=str(path))
+    return source, schema, samples
 
 
 def check_coverage(schema: dict[str, Any], ir2_params: list[dict] | None) -> tuple[dict[str, float], list[str]]:

@@ -170,6 +170,8 @@ class CodeSearchService:
                 "file": file_name,
                 "domain": str(r.get("domain") or ""),
                 "domain_rules": r.get("domain_rules"),
+                # 条目类型（T19.2，ADR-019 决策 1）：script|recipe——缺省 script（旧行兼容）
+                "kind": str(r.get("kind") or "script"),
                 "sonar_types": r.get("sonar_types") or [],
                 "keywords": r.get("keywords") or [],
                 "description": r.get("description"),
@@ -228,8 +230,9 @@ class CodeSearchService:
 
         match=None 表示未注入任何参考（原因见 self.last_reason，A-14 如实）：
         no_catalog / no_match / weak_filtered / read_failed / db_unavailable（T16.1 db 源）。
-        命中时 match = {ref_id, file, sha256, catalog_version, grade, score, domain}，
+        命中时 match = {ref_id, file, sha256, catalog_version, grade, score, domain, kind}，
         grade ∈ {type_matched, weak_keyword}（weak 默认被过滤，见 REASON_WEAK_FILTERED）；
+        kind ∈ {script, recipe}（T19.2，ADR-019 决策 1；file 旧条目无字段缺省 script）；
         db 源的 catalog_version = ref-scripts@v{version}（ADR-015）。
         """
         if min_score is None:
@@ -336,6 +339,7 @@ class CodeSearchService:
                 "grade": grade,
                 "score": round(score, 4),
                 "domain": str(entry.get("domain") or ""),
+                "kind": str(entry.get("kind") or "script"),
             }
         self.last_reason = reason or REASON_NO_MATCH
         logger.info("未注入参考范例（reason=%s），本次生成走无领域范例模式", self.last_reason)

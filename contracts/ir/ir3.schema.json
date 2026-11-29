@@ -403,9 +403,10 @@
           "type": "string",
           "enum": [
             "fresh_llm",
-            "cache_hit"
+            "cache_hit",
+            "deterministic_recipe"
           ],
-          "description": "脚本生成来源：LLM 新生成 / codegen 缓存命中（命中时本对象取旧生成配置）"
+          "description": "脚本生成来源：LLM 新生成 / codegen 缓存命中（命中时本对象取旧生成配置）/ 参数化配方确定性执行（T19.2，ADR-019 决策 1）"
         },
         "prompt_version": {
           "type": "string",

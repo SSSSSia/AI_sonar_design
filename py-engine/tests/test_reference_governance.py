@@ -127,7 +127,9 @@ def test_type_matched_injection_with_contract_fields(tmp_path):
     svc = CodeSearchService(d)
     content, match = svc.select_reference("# 拖曳线列阵声呐 CAD 设计文档\n水听器布置")
     assert content == REF_BODY_V1
-    assert set(match) == {"ref_id", "file", "sha256", "catalog_version", "grade", "score", "domain"}
+    assert set(match) == {"ref_id", "file", "sha256", "catalog_version", "grade", "score",
+                          "domain", "kind"}
+    assert match["kind"] == "script"  # file 旧条目无 kind 字段 → 默认 script（T19.2 加法演进）
     assert match["ref_id"] == "towed_array_system_twin"
     assert match["file"] == "towed_array_system_twin.py"
     assert match["grade"] == "type_matched"
