@@ -71,7 +71,7 @@ class TestCodegenCacheSemantics:
         calls = {"set": [], "generate": 0, "fix": 0, "sandbox_seq": []}
         _patch_chain(monkeypatch, [_sb(True)], cached=None, calls=calls)
         agent = A3Agent(llm=SimpleNamespace(chat=lambda m, **k: "GENERATED_SCRIPT"))
-        agent._ref_service = SimpleNamespace(select_reference=lambda d: (None, None),
+        agent._ref_service = SimpleNamespace(select_reference=lambda d, device_type=None: (None, None),
                                              last_reason="no_match")
         agent._inspect_step = lambda path: dict(INSPECTED)  # type: ignore[method-assign]
         agent.run("s", {"parameters": [], "design_document": "d"})
@@ -84,7 +84,7 @@ class TestCodegenCacheSemantics:
         calls = {"set": [], "generate": 0, "fix": 0, "sandbox_seq": []}
         _patch_chain(monkeypatch, [_sb(False), _sb(True)], cached=None, calls=calls)
         agent = A3Agent(llm=SimpleNamespace(chat=lambda m, **k: "GENERATED_SCRIPT"))
-        agent._ref_service = SimpleNamespace(select_reference=lambda d: (None, None),
+        agent._ref_service = SimpleNamespace(select_reference=lambda d, device_type=None: (None, None),
                                              last_reason="no_match")
         agent._fix = lambda code, err, domain=None: "FIXED_SCRIPT"  # type: ignore[method-assign]
         agent._inspect_step = lambda path: dict(INSPECTED)  # type: ignore[method-assign]
@@ -97,7 +97,7 @@ class TestCodegenCacheSemantics:
         calls = {"set": [], "generate": 0, "fix": 0, "sandbox_seq": []}
         _patch_chain(monkeypatch, [_sb(False)] * 5, cached=None, calls=calls)
         agent = A3Agent(llm=SimpleNamespace(chat=lambda m, **k: "GENERATED_SCRIPT"))
-        agent._ref_service = SimpleNamespace(select_reference=lambda d: (None, None),
+        agent._ref_service = SimpleNamespace(select_reference=lambda d, device_type=None: (None, None),
                                              last_reason="no_match")
         agent._fix = lambda code, err, domain=None: "FIXED_SCRIPT"  # type: ignore[method-assign]
         with pytest.raises(RuntimeError, match="3 轮修复后仍失败"):
@@ -118,7 +118,7 @@ class TestCodegenCacheSemantics:
             return "GENERATED_SCRIPT"
 
         agent = A3Agent(llm=SimpleNamespace(chat=lambda m, **k: "x"))
-        agent._ref_service = SimpleNamespace(select_reference=lambda d: (None, None),
+        agent._ref_service = SimpleNamespace(select_reference=lambda d, device_type=None: (None, None),
                                              last_reason="no_match")
         agent._generate = _gen  # type: ignore[method-assign]
         agent._inspect_step = lambda path: dict(INSPECTED)  # type: ignore[method-assign]
@@ -141,7 +141,7 @@ class TestCodegenCacheSemantics:
             return "GENERATED_SCRIPT"
 
         agent = A3Agent(llm=SimpleNamespace(chat=lambda m, **k: "x"))
-        agent._ref_service = SimpleNamespace(select_reference=lambda d: (None, None),
+        agent._ref_service = SimpleNamespace(select_reference=lambda d, device_type=None: (None, None),
                                              last_reason="no_match")
         agent._generate = _gen  # type: ignore[method-assign]
         agent._fix = lambda code, err, domain=None: "FIXED_SCRIPT"  # type: ignore[method-assign]

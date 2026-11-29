@@ -97,7 +97,10 @@ class A3Agent:
         # 沙箱执行/几何实测链路照跑，IR3 真实性不受缓存影响；修复循环 _fix 不查缓存。
         # T16.4 deposit 教训：仅「首轮生成且沙箱一次通过」的脚本写缓存——失败/修复产物
         # 不缓存（旧语义非空即写，坏脚本进缓存致 gate 驳回 rework 同键命中无法换新采样）。
-        ref_code, match_info = self._ref_service.select_reference(design_doc)
+        # T19.4（ADR-019 决策 3）：IR2 权威 device_type → 元数据精确选例优先（未识别=None
+        # →词法/融合路径逐字节回滚）；device_type 与 ref 检索的先后关系不变（键材料前置）
+        dt = str(ir2.get("device_type") or "").strip() or None
+        ref_code, match_info = self._ref_service.select_reference(design_doc, device_type=dt)
         if match_info:
             logger.info(
                 "A3 参考范例: %s (grade=%s score=%s)", match_info["file"], match_info["grade"], match_info["score"],

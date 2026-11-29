@@ -389,9 +389,10 @@
           "type": "string",
           "enum": [
             "type_matched",
-            "weak_keyword"
+            "weak_keyword",
+            "exact_type"
           ],
-          "description": "匹配分级（A0-2）：type_matched=标题命中 sonar_types；weak_keyword=纯关键词达阈值（默认被过滤，开启 REF_MATCH_ALLOW_WEAK 才可能注入）"
+          "description": "匹配分级（A0-2）：type_matched=标题命中 sonar_types；weak_keyword=纯关键词达阈值（默认被过滤，开启 REF_MATCH_ALLOW_WEAK 才可能注入）；exact_type=device_type 元数据精确匹配（T19.4，ADR-019 决策 3——零相似度零错域，无 score）"
         },
         "score": {
           "type": "number",

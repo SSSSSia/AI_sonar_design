@@ -247,7 +247,7 @@ def _patch_agent_chain(monkeypatch, vision_calls):
 def _run_agent(monkeypatch) -> dict[str, Any]:
     agent = A3Agent(llm=SimpleNamespace(chat=lambda messages, **k: "x = 1\n"))
     agent._ref_service = SimpleNamespace(
-        select_reference=lambda doc: (None, None), last_reason="no_catalog")
+        select_reference=lambda doc, device_type=None: (None, None), last_reason="no_catalog")
     agent._generate = lambda doc, params, ref_code, domain: "x = 1\n"  # type: ignore[method-assign]
     agent._inspect_step = lambda path: dict(INSPECTED)  # type: ignore[method-assign]
     ir2 = {"parameters": [], "design_document": "拖曳线列阵声呐湿端段设计"}

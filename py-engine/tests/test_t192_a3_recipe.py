@@ -78,7 +78,7 @@ def _make_agent(calls: dict) -> A3Agent:
     agent = A3Agent(llm=SimpleNamespace(
         chat=lambda messages, **k: (calls.__setitem__("chat", calls["chat"] + 1) or "GEN")))
     agent._ref_service = SimpleNamespace(
-        select_reference=lambda doc: (RECIPE_SRC, dict(RECIPE_MATCH)),
+        select_reference=lambda doc, device_type=None: (RECIPE_SRC, dict(RECIPE_MATCH)),
         last_reason="type_matched")
     agent._inspect_step = lambda path: dict(INSPECTED)  # type: ignore[method-assign]
     return agent
@@ -132,7 +132,7 @@ class TestA3RecipeBranch:
         _patch_chain(monkeypatch, [_sb(True)], calls)
         agent = _make_agent(calls)
         agent._ref_service = SimpleNamespace(
-            select_reference=lambda doc: ("SCRIPT_SRC", {**RECIPE_MATCH, "kind": "script"}),
+            select_reference=lambda doc, device_type=None: ("SCRIPT_SRC", {**RECIPE_MATCH, "kind": "script"}),
             last_reason="type_matched")
         ir3 = agent.run("s", {"parameters": [], "design_document": "d"})
         assert calls["chat"] == 1  # 走 LLM 生成

@@ -266,6 +266,12 @@ def test_ir3_t160_reference_used_forms() -> None:
         "sha256": "c" * 64, "match_grade": "type_matched",
         "generation_source": "deterministic_recipe",
     }))
+    # used=true：exact_type 匹配等级（T19.4，ADR-019 决策 3 枚举加值——无 score 合法）
+    _validate(schema, dict(base, reference_used={
+        "used": True, "ref_id": "towfish-recipe", "file": "towfish_recipe.py",
+        "sha256": "d" * 64, "match_grade": "exact_type",
+        "generation_source": "deterministic_recipe",
+    }))
     # used=true 缺必填（sha256）非法（if/then 约束）
     with pytest.raises(Exception):
         _validate(schema, dict(base, reference_used={

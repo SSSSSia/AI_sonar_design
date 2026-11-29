@@ -40,6 +40,7 @@ DEFAULT_REF_DIR = Path(__file__).resolve().parent / "ref_code"
 # 匹配分级（A0-2）：grade 取值
 GRADE_TYPE_MATCHED = "type_matched"    # 标题命中 sonar_types（权威信号）
 GRADE_WEAK_KEYWORD = "weak_keyword"    # 纯关键词达阈值（标题未命中）
+GRADE_EXACT_TYPE = "exact_type"        # device_type 元数据精确匹配（T19.4，ADR-019 决策 3）
 # 未注入原因（last_reason；A0-4 契约的降级原因来源）
 REASON_NO_CATALOG = "no_catalog"       # 目录缺失/坏 YAML/空索引
 REASON_NO_MATCH = "no_match"           # 有索引但无候选达阈值
@@ -223,20 +224,69 @@ class CodeSearchService:
     # ------------------------------------------------------------------
     # A0-2：双信号评分 + 三级匹配（无匹配不注入错域默认文件）
     # ------------------------------------------------------------------
+    def _exact_type_match(self, device_type: str) -> Optional[tuple[str, dict]]:
+        """device_type 元数据精确匹配（T19.4，ADR-019 决策 3）。
+
+        判据：entry.sonar_types 包含（strip/lower 相等）∨ domain 等值——零相似度打分，
+        不受 REF_MATCH_MIN_SCORE/ALLOW_WEAK 影响（错域注入 by construction 不存在，
+        T16.2 判据 B/weak 精度对本路径不适用=归档保留仅约束词法路径）。
+        排序确定性：recipe 优先（配方确定性执行优先于 prompt 注入，ADR-019 决策 1），
+        同 kind 内按 id 字典序。命中条目内容读取失败 → 跳过尝试下一候选（read_failed
+        语义留给词法路径兜底）。命中 match 不带 score（无相似度打分，A-16 不造值）。"""
+        entries = self._entries()
+        if not entries:
+            return None
+        dt = device_type.strip().lower()
+        candidates = [
+            e for e in entries
+            if dt in [str(t).strip().lower() for t in (e.get("sonar_types") or [])]
+            or str(e.get("domain") or "").strip().lower() == dt
+        ]
+        candidates.sort(
+            key=lambda e: (str(e.get("kind") or "script") != "recipe", str(e.get("id") or "")))
+        for entry in candidates:
+            filename = str(entry.get("file") or "")
+            content, sha = self._content_and_sha(filename)
+            if not content:
+                logger.warning("exact_type 命中条目内容读取失败，跳过: %s", filename)
+                continue
+            self.last_reason = None
+            return content, {
+                "ref_id": str(entry.get("id") or Path(filename).stem),
+                "file": filename,
+                "sha256": sha,
+                "catalog_version": str(entry.get("catalog_version") or self._catalog_version),
+                "grade": GRADE_EXACT_TYPE,
+                "domain": str(entry.get("domain") or ""),
+                "kind": str(entry.get("kind") or "script"),
+            }
+        return None
+
     def select_reference(
         self, design_document: str, top_n: int = 1, min_score: Optional[float] = None,
+        device_type: Optional[str] = None,
     ) -> tuple[str, Optional[dict]]:
         """返回 (content, match)。
 
         match=None 表示未注入任何参考（原因见 self.last_reason，A-14 如实）：
         no_catalog / no_match / weak_filtered / read_failed / db_unavailable（T16.1 db 源）。
         命中时 match = {ref_id, file, sha256, catalog_version, grade, score, domain, kind}，
-        grade ∈ {type_matched, weak_keyword}（weak 默认被过滤，见 REASON_WEAK_FILTERED）；
+        grade ∈ {type_matched, weak_keyword, exact_type}（weak 默认被过滤，见
+        REASON_WEAK_FILTERED；exact_type=device_type 元数据精确匹配，无 score——T19.4，
+        ADR-019 决策 3，REF_MATCH_MIN_SCORE/ALLOW_WEAK 均不参与）；
         kind ∈ {script, recipe}（T19.2，ADR-019 决策 1；file 旧条目无字段缺省 script）；
         db 源的 catalog_version = ref-scripts@v{version}（ADR-015）。
+        device_type 非空 → 元数据精确匹配优先（sonar_types 包含 ∨ domain 等值，零相似度
+        零错域）；未命中/缺省 → 既有词法/融合路径逐字节（关闭态回滚保证）。
         """
         if min_score is None:
             min_score = app_config.REF_MATCH_MIN_SCORE
+        # T19.4（ADR-019 决策 3）：device_type 元数据精确匹配优先——REF 三开关均不参与
+        # （正交路径，不复活 T16.2 已归档判据）；未命中/缺省落既有路径逐字节
+        if device_type:
+            exact = self._exact_type_match(device_type)
+            if exact is not None:
+                return exact
         entries = self._entries()
         if not entries:
             self.last_reason = (
