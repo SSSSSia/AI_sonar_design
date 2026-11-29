@@ -95,6 +95,9 @@ class A1Agent:
             "sub_queries": sub_queries,
             "retrieved_context": retrieved,
         }
+        # device_type 初判透传（T19.3）：A1 未判出则省略字段（A-16，旧快照形态）
+        if plan.get("device_type"):
+            ir1["device_type"] = plan["device_type"]
         # 检索全败如实补充 missing（A-16）
         if retrieved and all(r["doc_id"] == "" for r in retrieved):
             ir1["missing_items"].append("知识库检索无可用结果，相关知识缺失（如实标注）")
@@ -133,12 +136,17 @@ class A1Agent:
                 ][:8]
                 missing = [str(m) for m in (obj or {}).get("missing_items", []) if str(m).strip()]
                 if 4 <= len(sub_queries) <= 8:
-                    return {
+                    plan: dict[str, Any] = {
                         "objectives": objectives,
                         "missing_items": missing,
                         "sub_queries": sub_queries,
                         "source": "llm",
                     }
+                    # device_type 初判（T19.3，ADR-019 决策 2）：可判断才带出，缺省省略（A-16）
+                    dt = str((obj or {}).get("device_type") or "").strip()
+                    if dt:
+                        plan["device_type"] = dt
+                    return plan
                 logger.warning("A1 LLM 规划子查询数量 %s 越界，使用兜底", len(sub_queries))
             except Exception as exc:
                 logger.warning("A1 LLM 规划失败，使用兜底: %s", exc)

@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from pydantic import BaseModel
 
 from api.authz import require_admin, require_user
+from cad_engine import recipe
 from storage import object_store, ref_store
 
 logger = logging.getLogger("sonarcad.refscripts")
@@ -388,6 +389,45 @@ def import_catalog(req: ImportRequest | None = None, user: str = Depends(require
 # ----------------------------------------------------------------------
 # B3 候选沉淀（T16.3，ADR-015 v1.1 §9）：真实 gate2 批准 → pending 范例候选
 # ----------------------------------------------------------------------
+class RecipeCoverageRequest(BaseModel):
+    device_type: str
+    ir2_parameters: list[dict[str, Any]] = []
+
+
+@router.post("/recipe-coverage")
+def preview_recipe_coverage(req: RecipeCoverageRequest) -> dict[str, Any]:
+    """gate1 配方覆盖预览（T19.3，ADR-019 决策 2）：device_type 元数据匹配 active recipe
+    条目 → 参数需求与覆盖状态。审阅页显示——类型跑偏与缺参在 gate1 确定性可见（知识淹没
+    拦截点）。零 gateway 改动（现有 /api/v1/kb/** 路由已覆盖本前缀）。"""
+    dt = str(req.device_type or "").strip()
+    if not dt:
+        raise HTTPException(status_code=400, detail="device_type 不能为空")
+    hit_row = None
+    for r in ref_store.get_active_rows():
+        if str(r.get("kind") or "script") != "recipe":
+            continue
+        types = [str(t).strip().lower() for t in (r.get("sonar_types") or [])]
+        if dt.lower() in types or str(r.get("domain") or "").strip() == dt:
+            hit_row = r
+            break
+    if hit_row is None:
+        return {"matched": False, "device_type": dt,
+                "reason": "无 active 配方条目命中该 device_type（如实）"}
+    try:
+        content = object_store.download_text(hit_row["bucket"], hit_row["object_key"])
+        schema, _samples = recipe.parse_recipe(
+            content, origin=str(hit_row.get("ref_id") or "recipe"))
+    except Exception as exc:  # noqa: BLE001 - 配方读取/解析失败如实返回（A-16）
+        return {"matched": True, "device_type": dt, "ref_id": hit_row.get("ref_id"),
+                "error": f"配方读取/解析失败: {exc}"[:200]}
+    bound, missing = recipe.check_coverage(schema, req.ir2_parameters)
+    required = [{"id": e.get("id"), "name": e.get("name_match"), "unit": e.get("unit")}
+                for e in schema.get("required") or []]
+    return {"matched": True, "device_type": dt, "ref_id": hit_row.get("ref_id"),
+            "title": hit_row.get("title"), "required": required,
+            "bound": bound, "missing": missing, "covered": not missing}
+
+
 @router.get("/deposit-candidates")
 def list_deposit_candidates(limit: int = Query(50, ge=1, le=200),
                             user: str = Depends(require_admin)) -> dict[str, Any]:

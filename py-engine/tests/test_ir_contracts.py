@@ -101,6 +101,21 @@ def test_ir1_structure() -> None:
         _validate(_load("ir1.schema.json"), ir1)
 
 
+def test_ir1_device_type_forms() -> None:
+    """T19.3（ADR-019 决策 2）：device_type optional——合法/旧快照省略/类型非法。"""
+    schema = _load("ir1.schema.json")
+    ir1 = {
+        "objectives": [{"dimension": "类型", "value": "侧扫拖鱼", "explicit": True}],
+        "missing_items": [],
+        "sub_queries": ["q1", "q2", "q3", "q4"],
+        "retrieved_context": [],
+    }
+    _validate(schema, ir1)  # 旧快照形态（无 device_type）合法
+    _validate(schema, dict(ir1, device_type="侧扫声呐拖鱼"))
+    with pytest.raises(Exception):
+        _validate(schema, dict(ir1, device_type=123))  # 非 string 拒绝
+
+
 VALID_PARAMETER = {
     "id": "P-014",
     "name": "声阵段外径",
@@ -129,6 +144,11 @@ def test_ir2_parameter_requires_source() -> None:
     bad = dict(VALID_PARAMETER, source_type="guessed")
     with pytest.raises(Exception):
         _validate(schema, {"design_document": "# 方案", "parameters": [bad]})
+
+    # device_type（T19.3，ADR-019 决策 2）：合法/旧快照省略/类型非法
+    _validate(schema, dict(ir2, device_type="侧扫声呐拖鱼"))
+    with pytest.raises(Exception):
+        _validate(schema, dict(ir2, device_type=["拖鱼"]))  # 非 string 拒绝
 
 
 def test_ir3_feature_links_param() -> None:

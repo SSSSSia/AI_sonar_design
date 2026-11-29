@@ -10,6 +10,7 @@ import {
 } from '../../api/workflow'
 import { getSessionVisionViewsUrl } from '../../api/sessions'
 import { updateParameter, type ParamProposal } from '../../api/cadAgent'
+import { previewRecipeCoverage } from '../../api/references'
 import { ApiError } from '../../api/client'
 import { confirmParamProposals, ignoreParamProposal, listParamProposals, listTunes } from '../../api/cadAgent'
 import { summarizeTunes } from './tuneSummary'
@@ -157,6 +158,18 @@ export function ReviewTab({
     enabled: gate === 'gate2',
   })
   const tuneSum = summarizeTunes(gate === 'gate2' ? tunesQuery.data?.sessions : undefined)
+  // T19.3（ADR-019 决策 2）：gate1 配方覆盖预览——device_type 元数据匹配 + 参数覆盖状态，
+  // 类型跑偏与缺参在 gate1 确定性可见（知识淹没拦截点）；device_type 缺省不查（A-16）
+  const coverageQuery = useQuery({
+    queryKey: ['recipe-coverage', sessionId, ir2?.device_type],
+    queryFn: () =>
+      previewRecipeCoverage({
+        device_type: ir2!.device_type as string,
+        ir2_parameters: params(ir2!),
+      }),
+    enabled: gate === 'gate1' && !!ir2?.device_type,
+    retry: false,
+  })
 
   const [traceParam, setTraceParam] = useState<Ir2Param | null>(null)
   const [kbRefParam, setKbRefParam] = useState<Ir2Param | null>(null)
@@ -324,6 +337,11 @@ export function ReviewTab({
           title={`IR2 参数方案表（${params(ir2).length} 项）`}
           extra={
             <Space size={8}>
+              {gate === 'gate1' && ir2.device_type && (
+                <Tag color="geekblue" title="A1 初判/A2 权威继承（ADR-019 决策 2）——gate1 类型核对点">
+                  设备类型：{ir2.device_type}
+                </Tag>
+              )}
               {gate === 'gate2' && paused && hasAnyRole(roles, ['admin', 'designer']) && (
                 <Button size="small" onClick={() => { setEditParam(params(ir2)[0] ?? null); editForm.setFieldsValue({ pid: params(ir2)[0]?.id }) }}>
                   修改参数（E1 正向）
@@ -353,6 +371,34 @@ export function ReviewTab({
         </Card>
       ) : (
         <Card size="small"><Typography.Text type="secondary">IR2 尚未生成</Typography.Text></Card>
+      )}
+
+      {gate === 'gate1' && ir2?.device_type && (
+        <Card size="small" title="配方覆盖预览（gate1 拦截点 · ADR-019 决策 2）">
+          {coverageQuery.isLoading ? (
+            <Typography.Text type="secondary">查询中…</Typography.Text>
+          ) : coverageQuery.data?.matched ? (
+            coverageQuery.data.covered ? (
+              <Alert
+                type="success"
+                showIcon
+                message={`配方命中：${coverageQuery.data.ref_id}（参数覆盖完整）`}
+                description={`device_type=${ir2.device_type}——批准后 A3 将走确定性配方路径（零 LLM 生成，连通 by construction）。需求参数 ${coverageQuery.data.required?.length ?? 0} 项全部覆盖。`}
+              />
+            ) : (
+              <Alert
+                type="warning"
+                showIcon
+                message={`配方命中：${coverageQuery.data.ref_id}（缺参 ${coverageQuery.data.missing?.length ?? 0} 项——A3 将如实失败，绝不猜值）`}
+                description={`缺失参数：${coverageQuery.data.missing?.join('；') ?? ''}。建议驳回补参后重算，或人工确认本设计不适用该配方。`}
+              />
+            )
+          ) : (
+            <Typography.Text type="secondary">
+              无 active 配方命中 device_type={ir2.device_type}——A3 将走既有参考注入/生成路径（{coverageQuery.data?.reason ?? ''}）。
+            </Typography.Text>
+          )}
+        </Card>
       )}
 
       {ir3 && <Ir3Card ir3={ir3} params={params(ir2 ?? { design_document: '', parameters: [] })} />}

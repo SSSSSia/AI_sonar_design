@@ -12,6 +12,10 @@
       "minLength": 1,
       "description": "结构化设计文档（Markdown）"
     },
+    "device_type": {
+      "type": "string",
+      "description": "设备类型（T19.3，ADR-019 决策 2）：继承 IR1 初判值（A2 权威确认）；未识别则省略（A-16）。gate1 类型核对点=知识淹没拦截（审阅页显示）"
+    },
     "parameters": {
       "type": "array",
       "items": { "$ref": "#/$defs/parameter" }

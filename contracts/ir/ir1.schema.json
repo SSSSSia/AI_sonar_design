@@ -59,6 +59,10 @@
       },
       "description": "检索回的知识条目引用"
     },
+    "device_type": {
+      "type": "string",
+      "description": "设备类型初判（T19.3，ADR-019 决策 2）：如 拖鱼/拖曳线列阵声呐/声呐浮标/换能器基阵——A1 从需求与附图抽取，可判断才输出；不确定则省略（A-16 不造值）。受控词表=配方/范例注册类型并集，文档约束不硬枚举"
+    },
     "kb_selection": {
       "type": "object",
       "additionalProperties": false,

@@ -57,6 +57,8 @@ export interface Ir2Param {
 }
 export interface Ir2 {
   design_document: string
+  /** 设备类型（T19.3，ADR-019 决策 2）：A1 初判/A2 权威继承；未识别省略（旧快照无字段） */
+  device_type?: string
   parameters: Ir2Param[]
 }
 

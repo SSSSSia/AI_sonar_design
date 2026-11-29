@@ -43,6 +43,8 @@ class A2Agent:
     def run(self, ir1: dict[str, Any]) -> dict[str, Any]:
         objectives = ir1.get("objectives", [])
         contexts = ir1.get("retrieved_context", [])
+        # device_type 权威继承源（T19.3，ADR-019 决策 2）：纯透传不重判（避免二次方差）
+        device_type = str(ir1.get("device_type") or "").strip()
 
         known: dict[str, Any] = {}
         for o in objectives:
@@ -106,6 +108,9 @@ class A2Agent:
             })
 
         ir2 = {"design_document": design_doc, "parameters": parameters}
+        # device_type 权威继承（T19.3，ADR-019 决策 2）：IR1 初判缺省则省略（A-16，旧快照形态）
+        if device_type:
+            ir2["device_type"] = device_type
         if doc_degraded:
             # 降级标记进文档正文（A-16：不在参数里伪造出处）
             ir2["design_document"] = (

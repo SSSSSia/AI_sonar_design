@@ -181,3 +181,25 @@ export function depositFromRecord(sessionId: string, recordId: string) {
     { session_id: sessionId, record_id: recordId },
   )
 }
+
+/** T19.3（ADR-019 决策 2）：gate1 配方覆盖预览——device_type 元数据匹配 active recipe 条目，
+ *  返回参数需求与覆盖状态（审阅页显示：类型跑偏与缺参 gate1 确定性可见）。 */
+export interface RecipeCoverage {
+  matched: boolean
+  device_type: string
+  ref_id?: string
+  title?: string
+  required?: Array<{ id?: string; name?: string; unit?: string }>
+  bound?: Record<string, number>
+  missing?: string[]
+  covered?: boolean
+  reason?: string
+  error?: string
+}
+
+export function previewRecipeCoverage(body: {
+  device_type: string
+  ir2_parameters: object[]
+}) {
+  return post<RecipeCoverage>('/kb/references/recipe-coverage', body)
+}
