@@ -237,9 +237,12 @@ class CodeSearchService:
         if not entries:
             return None
         dt = device_type.strip().lower()
+        # 子串双向包含（对齐 A0-2 type_matched 语义）：A1 自由文本（如「侧扫声呐拖鱼」）
+        # 与注册词表短名（「拖鱼」）互相包含即命中——词表约束靠 gate1 核对，不做硬枚举
         candidates = [
             e for e in entries
-            if dt in [str(t).strip().lower() for t in (e.get("sonar_types") or [])]
+            if any(dt in t_l or t_l in dt
+                   for t_l in (str(t).strip().lower() for t in (e.get("sonar_types") or [])))
             or str(e.get("domain") or "").strip().lower() == dt
         ]
         candidates.sort(

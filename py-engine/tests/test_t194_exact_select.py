@@ -130,6 +130,18 @@ class TestExactTypeMatch:
         _, match = svc.select_reference(TOWED_DOC, device_type="side_scan_towfish")
         assert match["grade"] == "exact_type"  # domain 等值亦判命中
 
+    def test_substring_containment_free_text(self, db):
+        """T19.7：自由文本类型双向子串包含（对齐 A0-2 type_matched 语义）。"""
+        db.append(_row("towfish-recipe", RECIPE_BODY, ["侧扫声呐", "side scan sonar", "拖鱼"],
+                       kind="recipe"))
+        svc = CodeSearchService()
+        # A1 自由文本长名 ⊇ 词表短名
+        _, m1 = svc.select_reference(TOWFISH_DOC, device_type="侧扫声呐拖鱼")
+        assert m1["grade"] == "exact_type" and m1["ref_id"] == "towfish-recipe"
+        # 词表短名 ⊆ 长名（反向包含）
+        _, m2 = svc.select_reference(TOWFISH_DOC, device_type="声呐拖鱼")
+        assert m2["grade"] == "exact_type"
+
 
 class TestAgentPassthrough:
     def test_ir2_device_type_reaches_selector(self):

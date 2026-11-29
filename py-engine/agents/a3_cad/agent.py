@@ -106,8 +106,10 @@ class A3Agent:
         dt = str(ir2.get("device_type") or "").strip() or None
         ref_code, match_info = self._ref_service.select_reference(design_doc, device_type=dt)
         if match_info:
+            # score 缺省合法（exact_type 无相似度打分，A-16 不造值——T19.7 真链抓获）
             logger.info(
-                "A3 参考范例: %s (grade=%s score=%s)", match_info["file"], match_info["grade"], match_info["score"],
+                "A3 参考范例: %s (grade=%s score=%s)",
+                match_info["file"], match_info["grade"], match_info.get("score"),
             )
         else:
             logger.info("A3 未使用参考范例（reason=%s，无领域范例模式）", self._ref_service.last_reason)

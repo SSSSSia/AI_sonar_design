@@ -424,11 +424,13 @@ def preview_recipe_coverage(req: RecipeCoverageRequest) -> dict[str, Any]:
     if not dt:
         raise HTTPException(status_code=400, detail="device_type 不能为空")
     hit_row = None
+    dt_l = dt.lower()
     for r in ref_store.get_active_rows():
         if str(r.get("kind") or "script") != "recipe":
             continue
+        # 子串双向包含（对齐 exact_type 匹配语义，T19.7）：自由文本类型与注册词表互相包含
         types = [str(t).strip().lower() for t in (r.get("sonar_types") or [])]
-        if dt.lower() in types or str(r.get("domain") or "").strip() == dt:
+        if any(dt_l in t or t in dt_l for t in types) or str(r.get("domain") or "").strip() == dt:
             hit_row = r
             break
     if hit_row is None:
