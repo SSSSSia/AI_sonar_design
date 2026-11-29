@@ -69,6 +69,21 @@ def get_latest_version(session_id: str, ir_type: str) -> int:
     return row[0] if row else 0
 
 
+def count_snapshots(session_id: str, ir_type: str) -> int:
+    """统计某类型全部快照行数（**含已失效**）。
+
+    T19.6（ADR-019 决策 5）rework attempt 计数专用：被驳回标记 invalidated_at 的旧版本
+    同样代表一次既成采样，必须计入——否则 gate 驳回 rework 仍算首派（attempt=0），
+    codegen 缓存键不变，回声回归。get_latest_version 的未失效过滤正因此不可复用。"""
+    with _connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) FROM ir_snapshots WHERE session_id = %s AND ir_type = %s",
+            (session_id, ir_type),
+        )
+        row = cur.fetchone()
+    return int(row[0]) if row else 0
+
+
 def get_snapshot(session_id: str, ir_type: str, version: int) -> Optional[dict[str, Any]]:
     """按版本号取快照内容（T8.3 微调上下文：插件拉取指定基线版本产物）；不存在返回 None。
 

@@ -166,15 +166,23 @@ def codegen_cache_key(
     ref_fingerprint: str | None = None,
     prompt_version: str = "",
     rules_version: str = "",
+    attempt: int = 0,
 ) -> str:
     """IR2 参数指纹 + 生成配置指纹（T16.0 A0-3，PHASE-016）：design_document +
     parameters（A2 产物变动即 miss）+ 供应商标识（同 IR2 换供应商应 miss）+
     参考范例指纹（"{catalog_version}:{内容 sha256}"；None=未注入参考）+ 有效提示词
-    版本 + 领域规则版本——同 IR2 换范例/提示词/规则必须 miss，参考更新对既有方案生效。"""
-    key = fingerprint(
+    版本 + 领域规则版本——同 IR2 换范例/提示词/规则必须 miss，参考更新对既有方案生效。
+    attempt（T19.6，ADR-019 决策 5）：同会话重派采样序号（调用方传既有 IR3 快照数，含
+    已失效）——attempt>0 才入指纹材料（首派 0 与旧键逐字节一致，关闭态回滚保证）；
+    gate 驳回 rework 同 IR2 换采样序号 → 键必 miss → 换新采样（缓存回声根治，
+    「gate2 驳回后清 cache:codegen:*」运维纪律退役）。"""
+    parts: list[Any] = [
         ir2.get("design_document", ""), ir2.get("parameters", []),
         provider_tag, ref_fingerprint, prompt_version, rules_version,
-    )
+    ]
+    if attempt:
+        parts.append(f"attempt:{int(attempt)}")
+    key = fingerprint(*parts)
     return f"cache:codegen:{key}"
 
 

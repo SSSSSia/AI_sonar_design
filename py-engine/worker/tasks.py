@@ -334,13 +334,17 @@ def a3_task(self, session_id: str) -> dict:
         ir2 = ir_store.get_latest_snapshot(session_id, "IR2")
         if ir2 is None:
             raise RuntimeError(f"session {session_id} 缺少 IR2 快照，无法执行 A3")
-        _publish_log(session_id, "info", "A3 开始：生成 CadQuery 脚本并在沙箱执行（失败自动进入修复循环）")
+        # T19.6（ADR-019 决策 5）：重派采样序号=既有 IR3 快照数（含已失效）——首派 0
+        # （键材料不变），gate 驳回/RETRY 重派≥1（换键必 miss→换新采样，缓存回声根治）
+        attempt = ir_store.count_snapshots(session_id, "IR3")
+        _publish_log(session_id, "info",
+                     f"A3 开始（attempt={attempt}）：生成 CadQuery 脚本并在沙箱执行（失败自动进入修复循环）")
 
         ir3 = A3Agent(
             llm=llm_adapter,
             fix_max_rounds=CAD_FIX_MAX_ROUNDS,
             execute_timeout_s=CAD_EXECUTE_TIMEOUT_S,
-        ).run(session_id, ir2)
+        ).run(session_id, ir2, attempt=attempt)
 
         version = ir_store.save_snapshot(session_id, "IR3", ir3, created_by="A3")
         _record_trace(session_id, lambda: _a3_trace(ir3, ir2, session_id))

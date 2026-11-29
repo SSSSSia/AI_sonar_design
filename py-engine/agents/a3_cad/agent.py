@@ -86,8 +86,12 @@ class A3Agent:
         self._ref_service = CodeSearchService(REF_CODE_DIR or None)
 
     # ------------------------------------------------------------------
-    def run(self, session_id: str, ir2: dict[str, Any]) -> dict[str, Any]:
-        """IR2 → IR3。产物落 MinIO（step-models / cad-scripts 分桶，object_key 按会话组织）。"""
+    def run(self, session_id: str, ir2: dict[str, Any], attempt: int = 0) -> dict[str, Any]:
+        """IR2 → IR3。产物落 MinIO（step-models / cad-scripts 分桶，object_key 按会话组织）。
+
+        attempt（T19.6，ADR-019 决策 5）：重派采样序号（调用方=worker 传既有 IR3 快照数
+        含已失效；缺省 0=首派，缓存键材料不变）——gate 驳回 rework 换序号即换键，缓存回声
+        根治（「沙箱一次通过但语义驳回」的产物不再被 rework 命中）。"""
         design_doc = ir2["design_document"]
         if self._llm is None:
             raise RuntimeError("A3 依赖 LLM 生成 CadQuery 脚本，当前无可用供应商")
@@ -123,6 +127,7 @@ class A3Agent:
         ref_fingerprint = f"{match_info['catalog_version']}:{match_info['sha256']}" if match_info else None
         cache_key = cache.codegen_cache_key(
             ir2, provider_tag, ref_fingerprint, PROMPT_VERSION, validators.DOMAIN_RULES_VERSION,
+            attempt=attempt,
         )
         cached = cache.get_json("codegen", cache_key)
         _gen_fresh = False
