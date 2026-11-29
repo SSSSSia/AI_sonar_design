@@ -34,10 +34,17 @@ export function ReferencesTab() {
   const [imageResult, setImageResult] = useState<{ matches: RefImageMatch[]; caption: string } | null>(null)
   const [form, setForm] = useState({
     file: null as File | null, ref_id: '', title: '', description: '', domain: '', domain_rules: '',
-    sonar_types: [] as string[], keywords: [] as string[],
+    sonar_types: [] as string[], keywords: [] as string[], kind: 'script' as 'script' | 'recipe',
   })
 
-  const rowsQuery = useQuery({ queryKey: ['kb-ref-scripts'], queryFn: () => listRefScripts() })
+  // T19.5：存在「验证中」行时 3s 轮询（running→passed/failed 后停）
+  const rowsQuery = useQuery({
+    queryKey: ['kb-ref-scripts'], queryFn: () => listRefScripts(),
+    refetchInterval: (query) => {
+      const rs: RefScriptRow[] = query.state.data?.rows ?? []
+      return rs.some((r) => r.validation?.status === 'running') ? 3000 : false
+    },
+  })
   const rows: RefScriptRow[] = rowsQuery.data?.rows ?? []
   const latest = latestVersionIds(rows)
 
@@ -111,11 +118,11 @@ export function ReferencesTab() {
         ref_id: form.ref_id.trim(), title: form.title.trim() || undefined,
         description: form.description.trim() || undefined, domain: form.domain.trim() || undefined,
         domain_rules: form.domain_rules.trim() || undefined,
-        sonar_types: form.sonar_types, keywords: form.keywords,
+        sonar_types: form.sonar_types, keywords: form.keywords, kind: form.kind,
       })
-      message.success(`已登记 ${r.row.ref_id} v${r.row.version}（待确认，确认后参与检索）`)
+      message.success(`已登记 ${r.row.ref_id} v${r.row.version}（待确认；自动验证${r.validation_dispatched ? '已派发' : '派发失败'}，结果见「验证」列）`)
       setUploadOpen(false)
-      setForm({ file: null, ref_id: '', title: '', description: '', domain: '', domain_rules: '', sonar_types: [], keywords: [] })
+      setForm({ file: null, ref_id: '', title: '', description: '', domain: '', domain_rules: '', sonar_types: [], keywords: [], kind: 'script' })
       void queryClient.invalidateQueries({ queryKey: ['kb-ref-scripts'] })
     } catch (e) { message.error(errText(e, 180)) }
   }
@@ -166,6 +173,28 @@ export function ReferencesTab() {
       render: (_, r) => {
         const s = formatRefScope(r)
         return s ? <span style={{ fontSize: 12 }}>{s}</span> : <span style={{ color: 'var(--text-3)' }}>—</span>
+      },
+    },
+    {
+      // T19.5（ADR-019 决策 1）：条目类型——recipe=参数化配方（确定性执行），script=成品脚本
+      title: '类型', key: 'kind', width: 70,
+      render: (_, r) => r.kind === 'recipe'
+        ? <Tag color="purple" style={{ marginInlineEnd: 0 }}>配方</Tag>
+        : <Tag style={{ marginInlineEnd: 0 }}>脚本</Tag>,
+    },
+    {
+      // T19.5：上传自动验证（running→passed/failed；验证器异常如实 failed）
+      title: '验证', key: 'validation', width: 90,
+      render: (_, r) => {
+        const st = r.validation?.status
+        if (!st) return <span style={{ color: 'var(--text-3)' }}>—</span>
+        if (st === 'running') return <Tag color="processing" style={{ marginInlineEnd: 0 }}>验证中</Tag>
+        if (st === 'passed') return <Tag color="success" style={{ marginInlineEnd: 0 }}>通过</Tag>
+        return (
+          <Tooltip title={String(r.validation?.error ?? JSON.stringify(r.validation).slice(0, 200))}>
+            <Tag color="error" style={{ marginInlineEnd: 0 }}>未过</Tag>
+          </Tooltip>
+        )
       },
     },
     {
@@ -268,6 +297,12 @@ export function ReferencesTab() {
             onChange={(v) => setForm((s) => ({ ...s, sonar_types: v }))} />
           <Select mode="tags" placeholder="关键词" value={form.keywords}
             onChange={(v) => setForm((s) => ({ ...s, keywords: v }))} />
+          <Select value={form.kind} style={{ width: '100%' }}
+            onChange={(v) => setForm((s) => ({ ...s, kind: v }))}
+            options={[
+              { value: 'script', label: '成品脚本（prompt 注入参考）' },
+              { value: 'recipe', label: '参数化配方（确定性执行；上传即自动抽样验证）' },
+            ]} />
         </div>
       </Modal>
       <Modal

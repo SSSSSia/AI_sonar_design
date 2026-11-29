@@ -4,6 +4,15 @@ import { get, getBlob, http, patch, post } from './client'
 // 状态机 pending|active|disabled：检索只读 active；pending 激活走 confirm；无删除（撤回走状态）。
 
 export type RefScriptStatus = 'pending' | 'active' | 'disabled'
+export type RefScriptKind = 'script' | 'recipe'
+
+/** T19.5 上传自动验证报告（validation jsonb；结构由验证器定义，status 恒在） */
+export interface RefValidation {
+  status?: 'running' | 'passed' | 'failed'
+  kind?: RefScriptKind
+  error?: string
+  [k: string]: unknown
+}
 
 export interface RefScriptRow {
   id: string
@@ -25,6 +34,10 @@ export interface RefScriptRow {
   created_by?: string | null
   created_at: string
   updated_at: string
+  /** 条目类型（T19.5，ADR-019 决策 1）：script=成品脚本 | recipe=参数化配方（旧行缺省 script） */
+  kind?: RefScriptKind
+  /** 上传自动验证报告（T19.5）：running→passed/failed；旧行/文件源导入为 null */
+  validation?: RefValidation | null
   [k: string]: unknown
 }
 
@@ -81,7 +94,7 @@ export async function getRefViewsUrl(rowId: string): Promise<string | null> {
   }
 }
 
-/** 上传登记新脚本/新版本（multipart）→ pending 待确认。 */
+/** 上传登记新脚本/新版本（multipart）→ pending + 异步自动验证（T19.5）。 */
 export async function uploadRefScript(
   file: File,
   meta: {
@@ -92,6 +105,7 @@ export async function uploadRefScript(
     domain_rules?: string
     sonar_types?: string[]
     keywords?: string[]
+    kind?: RefScriptKind
   },
 ) {
   const form = new FormData()
@@ -103,8 +117,9 @@ export async function uploadRefScript(
   if (meta.domain_rules) form.append('domain_rules', meta.domain_rules)
   for (const t of meta.sonar_types ?? []) form.append('sonar_types', t)
   for (const k of meta.keywords ?? []) form.append('keywords', k)
+  if (meta.kind) form.append('kind', meta.kind)
   const resp = await http.post('/kb/references', form)
-  return resp.data as { row: RefScriptRow }
+  return resp.data as { row: RefScriptRow; validation_dispatched: boolean }
 }
 
 /** 元数据编辑 + 启停（active↔disabled；pending 激活须走 confirm）。 */
