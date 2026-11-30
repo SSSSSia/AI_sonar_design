@@ -228,13 +228,16 @@ class A3Agent:
         prompt/LLM 参与，A-16 不造值）。"""
         schema, _samples = recipe.parse_recipe(
             recipe_source, origin=str(match_info.get("ref_id") or "recipe"))
-        bound, missing = recipe.check_coverage(schema, ir2.get("parameters") or [])
+        bound, missing, id_map = recipe.check_coverage_full(schema, ir2.get("parameters") or [])
         if missing:
             raise RuntimeError(
                 f"配方参数覆盖不足（缺参不猜值，A-08/A-16）——配方 {match_info.get('ref_id')} 缺失: "
                 + "; ".join(missing)
             )
-        script = recipe.build_runner_source(recipe_source, bound)
+        # T19.7b：会话绑定 @obj 声明（声明制身份映射取代 legacy 近似——合并几何如实
+        # unmatched→unverified，不造 legacy 伪差 error）
+        decls = recipe.emit_object_declarations(schema, id_map)
+        script = recipe.build_runner_source(recipe_source, bound, decls=decls)
         gen_meta = {
             "ref": match_info,
             "ref_reason": self._ref_service.last_reason,

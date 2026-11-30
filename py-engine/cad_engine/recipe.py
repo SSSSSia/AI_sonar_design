@@ -49,14 +49,20 @@ def load_recipe(path) -> tuple[str, dict[str, Any], list[dict]]:
 
 
 def check_coverage(schema: dict[str, Any], ir2_params: list[dict] | None) -> tuple[dict[str, float], list[str]]:
-    """IR2 参数 → 配方 schema 绑定（T19.2 A3 配方分支消费）。
+    """IR2 参数 → 配方 schema 绑定（T19.2 A3 配方分支消费）；完整形态见 check_coverage_full。"""
+    bound, missing, _id_map = check_coverage_full(schema, ir2_params)
+    return bound, missing
 
-    匹配：name_match==param.name（strip 精确）优先，id==param.id 兜底；每个 schema 条目
-    消耗至多一个 IR2 参数（先命中先用）。required 缺失 → missing 人读清单；optional 缺失
-    取声明 default；值一律 float 数值化，不可数值化=缺参如实。返回 (bound, missing)。"""
+
+def check_coverage_full(
+    schema: dict[str, Any], ir2_params: list[dict] | None,
+) -> tuple[dict[str, float], list[str], dict[str, str]]:
+    """check_coverage 完整形态（T19.7b @obj 会话绑定）：额外返回 id_map
+    {schema_id: ir2 参数 id}——声明制 @obj 行的会话参数 id 来源。"""
     params = list(ir2_params or [])
     used: set[int] = set()
     bound: dict[str, float] = {}
+    id_map: dict[str, str] = {}
     missing: list[str] = []
     required_ids = {str(e.get("id") or "").strip() for e in schema.get("required") or []}
     entries = list(schema.get("required") or []) + list(schema.get("optional") or [])
@@ -66,6 +72,7 @@ def check_coverage(schema: dict[str, Any], ir2_params: list[dict] | None) -> tup
         label = nm or eid or "?"
         hit: int | None = None
         value = None
+        hit_pid: str | None = None
         for i, p in enumerate(params):
             if i in used:
                 continue
@@ -73,6 +80,7 @@ def check_coverage(schema: dict[str, Any], ir2_params: list[dict] | None) -> tup
                     eid and str(p.get("id") or "").strip() == eid):
                 hit = i
                 value = p.get("value")
+                hit_pid = str(p.get("id") or "").strip()
                 break
         if hit is None:
             if eid not in required_ids and e.get("default") is not None:
@@ -83,27 +91,65 @@ def check_coverage(schema: dict[str, Any], ir2_params: list[dict] | None) -> tup
         used.add(hit)
         try:
             bound[eid] = float(value)
+            if hit_pid:
+                id_map[eid] = hit_pid
         except (TypeError, ValueError):
             missing.append(f"{label}（值不可数值化: {value}）")
-    return bound, missing
+    return bound, missing, id_map
 
 
-def build_runner_source(recipe_source: str, params: dict) -> str:
-    """拼接式单文件：配方源码 + base64 传参尾段。
+def emit_object_declarations(schema: dict[str, Any], id_map: dict[str, str]) -> str | None:
+    """按 schema.OBJECTS+会话参数 id 绑定生成 @obj 注释行（T19.7b，T15.2 声明制格式：
+    ``# @obj <name> role=<role> params=<ir2id>:<dim>,...``）。
+
+    对象的全部 params 均有会话 id 绑定才生成（部分绑定=不完整声明，整对象如实省略）；
+    schema 无 OBJECTS → None（A-16 不造空声明）。dim 取各参数条目 dim 字段（缺省 other）。"""
+    objs = schema.get("objects") or []
+    if not objs:
+        return None
+    dim_by_id = {
+        str(e.get("id") or "").strip(): str(e.get("dim") or "other")
+        for e in list(schema.get("required") or []) + list(schema.get("optional") or [])
+    }
+    lines: list[str] = []
+    for o in objs:
+        pairs: list[str] = []
+        complete = True
+        for pid in o.get("params") or []:
+            ir2_id = id_map.get(str(pid))
+            if not ir2_id:
+                complete = False
+                break
+            pairs.append(f"{ir2_id}:{dim_by_id.get(str(pid), 'other')}")
+        if complete and pairs:
+            lines.append(
+                f"# @obj {o.get('name')} role={o.get('role')} params={','.join(pairs)}")
+    return "\n".join(lines) if lines else None
+
+
+def build_runner_source(recipe_source: str, params: dict, decls: str | None = None) -> str:
+    """拼接式单文件：配方源码 +（可选）会话绑定 @obj 声明块 + base64 传参尾段。
 
     base64 规避引号/反斜杠转义面（json 文本不经任何字符串字面量嵌套）；尾段 `result`
-    变量=沙箱自动导出契约（sandbox.py L63-77），零新机制。"""
+    变量=沙箱自动导出契约（sandbox.py L63-77），零新机制。decls=T19.7b 声明制身份映射
+    （parse_object_declarations 从注释行解析，参数 id 为会话实际 id）。"""
     payload = base64.b64encode(
         json.dumps(params, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).decode("ascii")
+    body = recipe_source.rstrip() + "\n"
+    if decls:
+        body += (
+            "\n# === object declarations（配方×会话参数绑定；T15.2 声明制，T19.7b）===\n"
+            + decls + "\n"
+        )
     runner = (
-        "\n\n# === recipe runner（确定性执行；ADR-019 决策 1，T19.1）===\n"
+        "\n# === recipe runner（确定性执行；ADR-019 决策 1，T19.1）===\n"
         "import base64 as _base64\n"
         "import json as _json\n"
         f"_params = _json.loads(_base64.b64decode('{payload}').decode('utf-8'))\n"
         "result = build(_params)\n"
     )
-    return recipe_source.rstrip() + "\n" + runner
+    return body + runner
 
 
 def _check_bbox(bbox_mm, expected: dict | None, tol: float) -> tuple[bool, str]:
