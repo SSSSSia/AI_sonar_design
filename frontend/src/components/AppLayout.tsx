@@ -359,7 +359,7 @@ function LlmStatusPill() {
 
 /** 侧栏系统状态盒（UI-3 sonar-ai 校准，mockup 08 侧栏）：三行真实健康态，60s 轮询。
  *  Agent 集群 = /api/v1/healthz（broker 连通 + 事件循环心跳，T9.1）；知识库 = /api/v1/kb/status
- *  （Milvus/Neo4j 可用性）；LLM = /api/v1/llm/provider（生效供应商 + 失败转移链）。
+ *  （pgvector/Neo4j 可用性）；LLM = /api/v1/llm/provider（生效供应商 + 失败转移链）。
  *  A-16：不夸大——探测失败/未配置一律如实灰/红态，不显示假「运行中」。 */
 function SysStatusBox() {
   const engine = useQuery({ queryKey: ['sys-engine-health'], queryFn: getEngineHealth, retry: false, refetchInterval: 60_000 })
@@ -380,7 +380,7 @@ function SysStatusBox() {
 
   if (kb.isError) rows.push({ label: '知识库', state: 'down', val: '不可达' })
   else if (!kb.data) rows.push({ label: '知识库', state: 'na', val: '探测中' })
-  // 网关侧 /kb/status 为粗粒度服务状态（不含 milvus/neo4j 明细）；存储级现状在系统管理页如实展示
+  // 网关侧 /kb/status 为粗粒度服务状态（不含 pgvector/neo4j 明细）；存储级现状在系统管理页如实展示
   else rows.push({ label: '知识库', state: 'up', val: '在线' })
 
   if (llm.isError || !llm.data?.name) rows.push({ label: 'LLM 供应商', state: 'down', val: '未配置' })

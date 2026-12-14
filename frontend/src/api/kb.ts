@@ -191,7 +191,7 @@ export interface KbStatus {
   chunks?: number
   extractions_confirmed?: number
   extractions_pending?: number
-  milvus_available?: boolean
+  vector_available?: boolean
   neo4j_available?: boolean
   [k: string]: unknown
 }

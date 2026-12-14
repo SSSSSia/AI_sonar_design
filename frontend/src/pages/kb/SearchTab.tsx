@@ -7,7 +7,7 @@ import { formatPaths, isGraphEntity } from './refSearchView'
 
 /**
  * U3.10 知识检索 Tab：包装三级降级检索（POST /api/v1/kb/search）。
- * 命中层级与降级轨迹如实展示（A-14/A-16）；分数仅向量级真实存在（Milvus 距离/重排序分），
+ * 命中层级与降级轨迹如实展示（A-14/A-16）；分数仅向量级真实存在（余弦相似度/重排序分），
  * 非向量级聚合呈现且不带分数。范围可选库（多选）或全部（含未归库文档不参与检索）。
  */
 
@@ -20,7 +20,7 @@ const LEVEL_LABEL: Record<string, { text: string; color: string }> = {
   'hybrid+graph': { text: 'hybrid+graph · 混合融合+图谱', color: 'gold' },
   'bm25+graph': { text: 'bm25+graph · 稀疏关键词+图谱', color: 'volcano' },
   'vector+graph': { text: 'vector+graph · 向量+图谱', color: 'cyan' },
-  vector: { text: 'vector · 向量（Milvus）', color: 'cyan' },
+  vector: { text: 'vector · 向量（pgvector）', color: 'cyan' },
   graph: { text: 'graph · 图谱（Neo4j 实体层）', color: 'green' },
   text: { text: 'text · 文本关键词', color: 'orange' },
   unavailable: { text: 'unavailable · 范围内无可检索知识', color: 'red' },

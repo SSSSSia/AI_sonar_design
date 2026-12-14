@@ -165,29 +165,47 @@ def test_query_batch_scoped(svc, monkeypatch):
 
 
 # ----------------------------------------------------------------------
-# Milvus search doc 集合过滤表达式（fake client）
+# 向量检索 doc 集合过滤参数（fake psycopg 连接；ADR-020 pgvector）
 # ----------------------------------------------------------------------
-class FakeSearchClient:
+class FakeSearchConn:
     def __init__(self):
-        self.filters = []
+        self.search_params: list[list] = []
 
-    def has_collection(self, name):
-        return True
+    def cursor(self):
+        conn = self
 
-    def search(self, collection, data, limit, filter=None, output_fields=None):
-        self.filters.append(filter)
-        return [[]]
+        class _Cur:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def execute(self, sql, params=None):
+                if "SELECT chunk_key" in " ".join(sql.split()):
+                    conn.search_params.append(list(params))
+
+            def fetchone(self):
+                return None
+
+            def fetchall(self):
+                return []
+
+        return _Cur()
+
+    def commit(self):
+        pass
 
 
-def test_milvus_search_doc_filter_expr(monkeypatch):
+def test_vector_search_doc_filter_param(monkeypatch):
     from kb.vector_store import ChunkVectorStore
 
-    fake = FakeSearchClient()
+    fake = FakeSearchConn()
     vs = ChunkVectorStore(client=fake)
     vs.search([0.0] * 4, top_k=5, doc_ids=["d1", "d2"])
-    assert fake.filters[-1] == 'doc_id in ["d1", "d2"]'
+    assert fake.search_params[-1][2] == ["d1", "d2"]  # doc 集合下推（PHASE-006 D6-2）
     vs.search([0.0] * 4, top_k=5)
-    assert fake.filters[-1] is None  # 不过滤路径
+    assert len(fake.search_params[-1]) == 4  # 不过滤路径：无 ANY 子句参数
 
 
 # ----------------------------------------------------------------------

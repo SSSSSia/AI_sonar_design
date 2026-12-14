@@ -143,28 +143,52 @@ class TestRenderStepViews:
 # ----------------------------------------------------------------------
 # cad_engine/ref_visual.py（fake store 注缝同 T17.4）
 # ----------------------------------------------------------------------
-class FakeVS:
+class FakePg:
+    """psycopg.Connection 形 fake（ADR-020）：检索返回预置行，记录 DELETE/INSERT。"""
+
     def __init__(self, hits=None):
         self._hits = hits or []
-        self.deleted: list[str] = []
-        self.inserted: list[list[dict]] = []
+        self.deletes: list[tuple] = []
+        self.inserted: list[list[tuple]] = []
+        self._result: list = []
 
-    def has_collection(self, name):
-        return True
+    def cursor(self):
+        conn = self
 
-    def delete(self, collection, filter):
-        self.deleted.append(filter)
+        class _Cur:
+            def __enter__(self):
+                return self
 
-    def query(self, collection, filter, output_fields=None):
-        return []
+            def __exit__(self, *a):
+                return False
 
-    def insert(self, collection, rows):
-        self.inserted.append(rows)
-        return {"insert_count": len(rows)}
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                if s.startswith("SELECT chunk_key"):
+                    conn._result = [dict(h) for h in conn._hits[:params[-1]]]
+                elif s.startswith("SELECT count("):
+                    conn._result = [{"n": 0}]
+                elif s.startswith("DELETE"):
+                    conn.deletes.append(tuple(params))
+                else:
+                    conn._result = []
 
-    def search(self, collection, data, limit, filter=None, output_fields=None):
-        # MilvusClient 契约：results = [每查询一列表]（results[0] 才是 hits）
-        return [[dict(h) for h in self._hits[:limit]]]
+            def executemany(self, sql, rows):
+                conn.executemany(sql, rows)
+
+            def fetchone(self):
+                return (conn._result or [None])[0]
+
+            def fetchall(self):
+                return list(conn._result)
+
+        return _Cur()
+
+    def executemany(self, sql, rows):
+        self.inserted.append([tuple(r) for r in rows])
+
+    def commit(self):
+        pass
 
 
 def patch_vs(monkeypatch, fake):
@@ -195,7 +219,7 @@ class TestSyncRefVisual:
         monkeypatch.setattr(llm_vision, "describe_images",
                             (lambda imgs, prompt, model=None: caption) if caption is not None
                             else (lambda imgs, prompt, model=None: None))
-        patch_vs(monkeypatch, FakeVS())
+        patch_vs(monkeypatch, FakePg())
         if embed is None:
             monkeypatch.setattr("kb.embeddings.embed_texts", lambda texts: None)
         else:
@@ -212,18 +236,17 @@ class TestSyncRefVisual:
         from kb.vector_store import ChunkVectorStore
         seen = {}
 
-        class Spy(FakeVS):
-            def insert(self, collection, rows):
-                seen["rows"] = rows
-                return {"insert_count": len(rows)}
+        class Spy(FakePg):
+            def executemany(self, sql, rows):
+                seen["rows"] = [tuple(r) for r in rows]
 
         monkeypatch.setattr(ref_visual, "_store",
                             lambda: ChunkVectorStore(collection="t175", client=Spy()))
         ref_visual.sync_ref_visual(self.ROW, "code")
         rows = seen["rows"]
-        assert rows[0]["doc_id"] == "transducer_array"
-        assert rows[0]["location"] == "v2"
-        assert "平面基阵" in rows[0]["text"]  # caption 全文落 text=人工可核对（A-16）
+        assert rows[0][3] == "transducer_array"
+        assert rows[0][4] == "v2"
+        assert "平面基阵" in rows[0][5]  # caption 全文落 text=人工可核对（A-16）
 
     def test_sandbox_fail_stage(self, monkeypatch):
         self._patch_chain(monkeypatch, sandbox_ok=False)
@@ -257,9 +280,9 @@ class TestSyncRefVisual:
 
 class TestVisualSearch:
     def test_rank_and_caption(self, monkeypatch):
-        fake = FakeVS(hits=[
-            {"entity": {"doc_id": "a", "location": "v1", "text": "拖鱼描述"}, "distance": 0.9},
-            {"entity": {"doc_id": "b", "location": "v1", "text": "浮标描述"}, "distance": 0.7},
+        fake = FakePg(hits=[
+            {"chunk_key": "a:0", "doc_id": "a", "location": "v1", "text": "拖鱼描述", "score": 0.9},
+            {"chunk_key": "b:0", "doc_id": "b", "location": "v1", "text": "浮标描述", "score": 0.7},
         ])
         patch_vs(monkeypatch, fake)
         monkeypatch.setattr(llm_vision, "describe_images", lambda imgs, prompt, model=None: "查询图描述")
@@ -269,7 +292,7 @@ class TestVisualSearch:
         assert out["a"][2] == "拖鱼描述"
 
     def test_caption_fail_empty(self, monkeypatch):
-        patch_vs(monkeypatch, FakeVS())
+        patch_vs(monkeypatch, FakePg())
         monkeypatch.setattr(llm_vision, "describe_images", lambda imgs, prompt, model=None: None)
         assert ref_visual.search_visual_by_image(PNG) == {}
 

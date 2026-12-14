@@ -6,7 +6,7 @@
   → render_step_views 三子图 PNG（子进程纪律）
   → upload_bytes MinIO ref-scripts 桶 {ref_id}/v{version}/views/views.png（可回看）
   → describe_images 中文结构化 caption（GLM-4.5V/Qwen2.5-VL，llm/vision.py）
-  → embed_texts（bge-m3 既有链）→ Milvus ref_visuals 集合
+  → embed_texts（bge-m3 既有链）→ pgvector ref_visuals 集合
     （doc_id=ref_id / location=v{version} / **text=caption 全文——人工可核对**，A-16）
 
 查询侧：用户上传装备图 → 同款 caption → 同空间检索 → active 过滤（get_active_rows
@@ -70,7 +70,7 @@ def sync_ref_visual(row: dict[str, Any], content: str) -> dict[str, Any]:
         return {"ok": False, "stage": "upload", "detail": str(exc)[:200],
                 "caption": "", "png_key": png_key}
 
-    # ④ VLM 中文 caption（人工可核对：caption 全文落 Milvus text 字段并随查询回显）
+    # ④ VLM 中文 caption（人工可核对：caption 全文落 vec_store.text 字段并随查询回显）
     from llm.vision import describe_images
 
     caption = describe_images([rendered["png"]], CAPTION_PROMPT)
@@ -78,7 +78,7 @@ def sync_ref_visual(row: dict[str, Any], content: str) -> dict[str, Any]:
         return {"ok": False, "stage": "caption", "detail": "VLM 未返回描述",
                 "caption": "", "png_key": png_key}
 
-    # ⑤ embedding → Milvus ref_visuals
+    # ⑤ embedding → pgvector ref_visuals
     try:
         from kb.embeddings import embed_texts
 

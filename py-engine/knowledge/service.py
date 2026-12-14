@@ -39,7 +39,7 @@ class RetrievalResult:
     level: str
     degraded_from: list[str] = field(default_factory=list)
     refs: list[dict[str, str]] = field(default_factory=list)
-    # U3.10 知识检索 Tab：向量层逐块命中 [{doc_id, location, text, score}]（score=Milvus
+    # U3.10 知识检索 Tab：向量层逐块命中 [{doc_id, location, text, score}]（score=pgvector
     # 真实距离，重排序开启时为重排序分）；非向量级为空——不造分数（A-16）。随 L1 缓存往返。
     hits: list[dict[str, Any]] = field(default_factory=list)
 
@@ -77,7 +77,7 @@ class GraphRAGService:
         r.content / r.level / r.degraded_from
 
     A-14 三级降级（T3.2 补全，enable_kb_levels=True 时启用后两级）：
-      local(SDK 图谱) → basic(SDK 向量) → graph(自建 Neo4j 实体层) → vector(Milvus) → text(关键词)
+      local(SDK 图谱) → basic(SDK 向量) → graph(自建 Neo4j 实体层) → vector(pgvector) → text(关键词)
     测试场景可直接构造 GraphRAGService()（默认关 KB 扩展级，行为与阶段 1 一致）。
     """
 
@@ -210,7 +210,7 @@ class GraphRAGService:
         doc_scope = self._scope_doc_ids(kb_ids) if scoped else None
         if scoped and not doc_scope:
             # T14.8（审查问题 9a 边界残留）：范围解析为空集（选定库无归属文档）——
-            # 与文本级同口径如实 unavailable；不得把空列表传给 Milvus 退化成全库检索
+            # 与文本级同口径如实 unavailable；不得把空列表传给向量检索退化成全库
             # （vector_store 语义「空列表=不过滤」）。
             return RetrievalResult(
                 "选定知识库范围内无可检索知识（未归库不参与检索）", "unavailable", degraded
@@ -255,7 +255,7 @@ class GraphRAGService:
                 if bm25_hit is None:
                     degraded.append("bm25")
 
-            vector_hit = self._try_milvus(query, doc_scope=doc_scope)
+            vector_hit = self._try_vector(query, doc_scope=doc_scope)
             if vector_hit is None:
                 degraded.append("vector")
 
@@ -284,7 +284,7 @@ class GraphRAGService:
                 # hits 保留全局 RRF 混排（诚实可见三路名次）。
                 chunk_items = [h for h in fused if not h.get("kind")]
                 entity_items = [h for h in fused if h.get("kind") == "graph"][:5]
-                content = "知识库混合检索结果（BM25+Milvus RRF 融合）：\n\n" + "\n\n---\n\n".join(
+                content = "知识库混合检索结果（BM25+pgvector RRF 融合）：\n\n" + "\n\n---\n\n".join(
                     f"[{h.get('doc_id', '?')}#{h.get('location', '?')}]\n{h.get('text', '')}"
                     for h in chunk_items[:5]
                 )
@@ -426,13 +426,13 @@ class GraphRAGService:
         content = header + "\n\n".join(contents)
         return content, _refs_with_kb(refs), entity_hits
 
-    def _try_milvus(self, query: str, doc_scope: Optional[list[str]] = None) -> Optional[tuple[str, list[dict[str, str]], list[dict[str, Any]]]]:
+    def _try_vector(self, query: str, doc_scope: Optional[list[str]] = None) -> Optional[tuple[str, list[dict[str, str]], list[dict[str, Any]]]]:
         from kb.embeddings import embed_texts
         from kb.rerank import get_reranker
         from kb.vector_store import ChunkVectorStore
 
         vs = ChunkVectorStore()
-        if not self._probe_ok("milvus", vs.available):
+        if not self._probe_ok("vector", vs.available):
             return None
         vectors = embed_texts([query])
         if not vectors:
@@ -447,7 +447,7 @@ class GraphRAGService:
             return None
         if rerank_on:
             hits = reranker.apply(query, hits)
-        content = "知识库向量检索结果（Milvus chunks）：\n\n" + "\n\n---\n\n".join(
+        content = "知识库向量检索结果（pgvector chunks）：\n\n" + "\n\n---\n\n".join(
             f"[{h.get('doc_id', '?')}#{h.get('location', '?')}]\n{h.get('text', '')}"
             for h in hits
         )
@@ -461,7 +461,7 @@ class GraphRAGService:
 
     def _try_bm25(self, query: str, doc_scope: Optional[list[str]] = None,
                   ) -> Optional[tuple[str, list[dict[str, str]], list[dict[str, Any]]]]:
-        """BM25 稀疏路（T17.2，kb/bm25.py；镜像 _try_milvus 3 元组契约）。
+        """BM25 稀疏路（T17.2，kb/bm25.py；镜像 _try_vector 3 元组契约）。
 
         rerank 配置可用时按 fetch_k 宽召回（与 vector 路对称，融合后统一重排）；
         语料空/加载失败/零命中 → None（调用方降级，A-14 如实；退化语料见 T17.1 实发）。"""

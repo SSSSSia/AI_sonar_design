@@ -649,7 +649,7 @@ def delete_llm_provider(name: str, user: str = Depends(require_admin)) -> dict:
 
 # ----------------------------------------------------------------------
 # U3.10 知识检索（前端知识库页「知识检索」Tab）：包装三级降级检索 service；
-# 逐块命中带真实分数（仅向量级——Milvus 距离/重排序分，A-16 不造分数），
+# 逐块命中带真实分数（仅向量级——余弦相似度/重排序分，A-16 不造分数），
 # 降级轨迹如实返回（A-14）。
 # ----------------------------------------------------------------------
 class SearchBody(BaseModel):
@@ -741,9 +741,9 @@ def kb_status(user: str = Depends(require_user)) -> dict[str, Any]:
         try:
             from kb.vector_store import ChunkVectorStore
 
-            status["milvus_available"] = ChunkVectorStore().available()
+            status["vector_available"] = ChunkVectorStore().available()
         except Exception:
-            status["milvus_available"] = False
+            status["vector_available"] = False
         try:
             from storage.neo4j_store import Neo4jStore
 

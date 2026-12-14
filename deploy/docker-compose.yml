@@ -1,5 +1,5 @@
 # Sonar-CAD v2 数据底座（T0.2）
-# 服务清单：PostgreSQL 17 / Neo4j 5 / Milvus(standalone+etcd) / MinIO / Redis 7.2 / RabbitMQ / Nginx
+# 服务清单：PostgreSQL 17(pgvector) / Neo4j 5 / MinIO / Redis 7.2 / RabbitMQ（ADR-020 容器精简：Milvus 三件套并入 pgvector、nginx 移除）
 #
 # 使用方式（在仓库根目录执行）：
 #   docker compose -f deploy/docker-compose.yml --env-file .env up -d
@@ -8,7 +8,7 @@
 # 注意：
 # - MinIO 分桶（step-models / cad-scripts / design-docs / validation-reports / knowledge-dumps）
 #   由应用启动时创建，不在本文件内。
-# - Milvus standalone 依赖独立 etcd + 内部 MinIO（官方标准拓扑，不占用业务 MinIO 端口）。
+# - 向量检索 = pgvector 扩展（ADR-020）：vec_store 单表，随 POSTGRES 容器走，零独立容器；
 # - MinIO 镜像说明：官方 minio/minio 已于 2026-02 从 Docker Hub 全量下架（社区版转 source-only）。
 #   现用 Chainguard 官方二进制重构镜像（0 CVE），按 digest 固定；决策与备选方案见 docs/adr/ADR-002。
 # - 国内网络拉取 Docker Hub 失败时两种解法：
@@ -27,9 +27,6 @@ volumes:
   neo4j-data:
   redis-data:
   minio-data:
-  etcd-data:
-  milvus-minio-data:
-  milvus-data:
   rabbitmq-data:
   prometheus-data:
   grafana-data:
@@ -38,7 +35,8 @@ volumes:
 services:
   # ---------- 业务库 ----------
   postgres:
-    image: ${DOCKER_MIRROR:-}postgres:17-alpine
+    # pgvector 官方镜像（postgresql 17 + vector 扩展预装；数据卷 pg-data 原样复用，ADR-020）
+    image: ${DOCKER_MIRROR:-}pgvector/pgvector:pg17
     container_name: sonar-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-sonarcad}
@@ -81,85 +79,16 @@ services:
     networks: [sonar-net]
     restart: unless-stopped
 
-  # ---------- 向量库：Milvus standalone（etcd + 内部 MinIO + milvus） ----------
-  etcd:
-    image: ${QUAY_MIRROR:-quay.io/}coreos/etcd:v3.5.14
-    container_name: sonar-etcd
-    environment:
-      ETCD_AUTO_COMPACTION_MODE: revision
-      ETCD_AUTO_COMPACTION_RETENTION: "1000"
-      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
-    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
-    volumes:
-      - etcd-data:/etcd
-    healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health"]
-      interval: 15s
-      timeout: 10s
-      retries: 5
-      start_period: 10s
-    networks: [sonar-net]
-    restart: unless-stopped
-
   # Chainguard 镜像以非 root(65532) 运行；旧卷数据由 root 写入，需一次性移交属主（幂等）
   minio-volume-init:
     image: cgr.dev/chainguard/minio@sha256:83b4a2d9f21bbf5127ef8b8bbe456d371cd35c8d03ec72262866ceee889c9a88
     container_name: sonar-minio-volume-init
     user: "0:0"
     entrypoint: ["/bin/bash", "-c"]
-    command: ["chown -R 65532:65532 /data /minio_data"]
+    command: ["chown -R 65532:65532 /data"]
     volumes:
       - minio-data:/data
-      - milvus-minio-data:/minio_data
     networks: [sonar-net]
-
-  milvus-minio:
-    # Chainguard 官方二进制重构，按 digest 固定版本（0 CVE，见 ADR-002）
-    image: cgr.dev/chainguard/minio@sha256:83b4a2d9f21bbf5127ef8b8bbe456d371cd35c8d03ec72262866ceee889c9a88
-    container_name: sonar-milvus-minio
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    # 镜像 entrypoint 即 /usr/bin/minio，command 只传参数
-    command: ["server", "/minio_data"]
-    volumes:
-      - milvus-minio-data:/minio_data
-    depends_on:
-      minio-volume-init:
-        condition: service_completed_successfully
-    healthcheck:
-      test: ["CMD", "/usr/bin/mc", "ready", "local"]
-      interval: 15s
-      timeout: 10s
-      retries: 5
-      start_period: 10s
-    networks: [sonar-net]
-    restart: unless-stopped
-
-  milvus:
-    image: ${DOCKER_MIRROR:-}milvusdb/milvus:v2.4.17
-    container_name: sonar-milvus
-    command: ["milvus", "run", "standalone"]
-    environment:
-      ETCD_ENDPOINTS: etcd:2379
-      MINIO_ADDRESS: milvus-minio:9000
-    ports:
-      - "19530:19530"   # gRPC/SDK 接入
-    volumes:
-      - milvus-data:/var/lib/milvus
-    depends_on:
-      etcd:
-        condition: service_healthy
-      milvus-minio:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
-      interval: 20s
-      timeout: 10s
-      retries: 5
-      start_period: 60s
-    networks: [sonar-net]
-    restart: unless-stopped
 
   # ---------- 文件存储（业务 MinIO，D-10 分桶） ----------
   minio:
@@ -227,27 +156,6 @@ services:
       timeout: 10s
       retries: 5
       start_period: 20s
-    networks: [sonar-net]
-    restart: unless-stopped
-
-  # ---------- 网关入口（D-03：Nginx + Spring Cloud Gateway） ----------
-  # 骨架期：/api → gateway:8080，/ws → notify:8084；前端静态资源托管在阶段 4 接入。
-  nginx:
-    image: ${DOCKER_MIRROR:-}nginx:1.27-alpine
-    container_name: sonar-nginx
-    ports:
-      - "80:80"
-    extra_hosts:
-      # Linux 兼容：容器内经 host.docker.internal 访问宿主机上的 gateway/notify
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-    healthcheck:
-      # 用 127.0.0.1 避免 busybox wget 解析 localhost 走 IPv6 被拒
-      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1/healthz || exit 1"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
     networks: [sonar-net]
     restart: unless-stopped
 
@@ -394,7 +302,6 @@ services:
       NOTIFY_BASE_URL: http://notify:8084
       NEO4J_URI: bolt://neo4j:7687
       NEO4J_AUTH: ${NEO4J_AUTH}
-      KB_MILVUS_URI: http://milvus:19530
       MINIO_ENDPOINT: minio:9000
       # presigned URL 交付宿主（插件/e2e）时的公开替换端点（19000=宿主映射端口）
       MINIO_PRESIGN_PUBLIC_ENDPOINT: ${MINIO_PRESIGN_PUBLIC_ENDPOINT:-http://localhost:19000}
@@ -448,7 +355,7 @@ services:
     profiles: ["app"]
     restart: unless-stopped
     ports:
-      # 80 已被数据底座入口 nginx（host.docker.internal 形态）占用；全栈模式前端即入口
+      # 全栈容器模式前端即入口（ADR-020：底座入口 nginx 已移除）
       - "${FRONTEND_PORT:-3000}:80"
     depends_on:
       gateway: { condition: service_started }

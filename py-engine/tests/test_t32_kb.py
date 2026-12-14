@@ -83,45 +83,76 @@ def test_extractor_unparseable_chunk_skipped():
 
 
 # ----------------------------------------------------------------------
-# 向量库（fake client 行为 + 真实容器探活）
+# 向量库（fake psycopg 连接行为 + 真实容器探活；ADR-020 pgvector）
 # ----------------------------------------------------------------------
-class FakeMilvus:
+class _FakeCursor:
+    def __init__(self, conn):
+        self.conn = conn
+        self._rows: list[dict] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        s = " ".join(sql.split())
+        self.conn.executed.append((s[:40], params))
+        if s.startswith("SELECT 1"):
+            self._rows = [{"x": 1}]
+        elif s.startswith("SELECT count("):
+            coll, doc = params
+            self._rows = [{"n": sum(1 for k in self.conn.rows if k[0] == coll and k[2] == doc)}]
+        elif s.startswith("SELECT chunk_key"):
+            # 检索：params=[qvec, collection, (doc_ids)?, qvec, top_k]
+            qvec = [float(x) for x in params[0].strip("[]").split(",")]
+            doc_ids = params[2] if len(params) == 5 else None
+            cand = [r for r in self.conn.rows.values()
+                    if r["collection"] == params[1]
+                    and (not doc_ids or r["doc_id"] in doc_ids)]
+            for r in cand:
+                dot = sum(a * b for a, b in zip(qvec, r["vec"]))
+                norm = (sum(a * a for a in qvec) * sum(b * b for b in r["vec"])) ** 0.5 or 1.0
+                r["score"] = dot / norm
+            self._rows = sorted(cand, key=lambda r: -r["score"])[:params[-1]]
+        elif s.startswith("DELETE"):
+            coll, doc = params
+            for k in [k for k in self.conn.rows if k[0] == coll and k[2] == doc]:
+                del self.conn.rows[k]
+
+    def executemany(self, sql, rows):
+        for r in rows:  # (collection, chunk_key, vec_str, doc_id, location, text)
+            self.conn.rows[(r[0], r[1], r[3])] = {
+                "collection": r[0], "chunk_key": r[1],
+                "vec": [float(x) for x in r[2].strip("[]").split(",")],
+                "doc_id": r[3], "location": r[4], "text": r[5], "score": 0.0}
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class FakePgConn:
+    """psycopg.Connection 形 fake：内存行集 + 真余弦排序（对齐 pgvector 语义）。"""
+
     def __init__(self):
-        self.rows: dict[str, dict] = {}
-        self.has = True
+        self.rows: dict[tuple, dict] = {}
+        self.executed: list[tuple] = []
 
-    def has_collection(self, name):
-        return self.has
+    def cursor(self):
+        return _FakeCursor(self)
 
-    def create_collection(self, *a, **k):
-        self.has = True
-
-    def delete(self, name, filter):
-        doc = filter.split('"')[1]
-        self.rows = {k: v for k, v in self.rows.items() if not k.startswith(doc + ":")}
-
-    def insert(self, name, rows):
-        for r in rows:
-            self.rows[r["chunk_key"]] = r
-
-    def query(self, name, filter, output_fields):
-        doc = filter.split('"')[1]
-        return [k for k in self.rows if k.startswith(doc + ":")]
-
-    def search(self, name, data, limit, output_fields, filter=None):
-        return [[{"entity": {**v}, "distance": 0.9} for k, v in list(self.rows.items())[:limit]]]
-
-    def list_collections(self):
-        return ["kb_chunks"]
-
-    def prepare_index_params(self):
-        return type("IP", (), {"add_index": lambda self, **k: None})()
+    def commit(self):
+        pass
 
 
 def test_vector_store_upsert_delete_search_roundtrip():
     from kb.vector_store import ChunkVectorStore
 
-    fake = FakeMilvus()
+    fake = FakePgConn()
     vs = ChunkVectorStore(client=fake)
     assert vs.available()
     n = vs.upsert_chunks("doc1",
@@ -129,18 +160,36 @@ def test_vector_store_upsert_delete_search_roundtrip():
                           {"chunk_index": 2, "location": "第1页#块2", "text": "乙"}],
                          [[0.1] * 4, [0.2] * 4])
     assert n == 2
-    assert set(fake.rows) == {"doc1:1", "doc1:2"}
+    assert {k[1] for k in fake.rows} == {"doc1:1", "doc1:2"}
     # 增量重写：同 doc 先删后插
     vs.upsert_chunks("doc1", [{"chunk_index": 1, "location": "第1页", "text": "甲2"}], [[0.3] * 4])
-    assert set(fake.rows) == {"doc1:1"}
+    assert {k[1] for k in fake.rows} == {"doc1:1"}
     assert vs.delete_doc("doc1") == 1
     assert fake.rows == {}
     hits = vs.search([0.1] * 4, top_k=3)
     assert hits == []
 
 
+def test_vector_store_search_cosine_order_and_doc_filter():
+    """检索：真余弦降序 + score 语义（同向=1，对齐原 Milvus COSINE）+ doc_ids 集合过滤。"""
+    from kb.vector_store import ChunkVectorStore
+
+    fake = FakePgConn()
+    vs = ChunkVectorStore(client=fake)
+    vs.upsert_chunks("doc1", [{"chunk_index": 1, "location": "L1", "text": "近"},
+                              {"chunk_index": 2, "location": "L2", "text": "中"}],
+                     [[1.0, 0.0, 0.0, 0.0], [0.6, 0.8, 0.0, 0.0]])
+    vs.upsert_chunks("doc2", [{"chunk_index": 1, "location": "L3", "text": "远"}],
+                     [[0.0, 0.0, 1.0, 0.0]])
+    hits = vs.search([1.0, 0.0, 0.0, 0.0], top_k=3)
+    assert [h["doc_id"] for h in hits] == ["doc1", "doc1", "doc2"]  # 余弦降序
+    assert hits[0]["score"] == pytest.approx(1.0, abs=1e-6)
+    hits = vs.search([1.0, 0.0, 0.0, 0.0], top_k=3, doc_ids=["doc2"])
+    assert [h["doc_id"] for h in hits] == ["doc2"]
+
+
 def test_vector_store_real_container_probe():
-    """实连本机 Milvus（compose 就绪时探活；不可达只记 skip 不断言）。"""
+    """实连本机 PG（compose 就绪时探活；不可达只记 skip 不断言）。"""
     from kb.vector_store import ChunkVectorStore
 
     vs = ChunkVectorStore()
@@ -206,7 +255,7 @@ def test_build_one_all_layers_ok(kb_doc_env, monkeypatch):
 
 
 def test_build_one_degrades_layer_by_layer(kb_doc_env, monkeypatch):
-    """Milvus/embedding/Neo4j 逐层不可用：如实 skipped，语料层兜底 → 仍 indexed（A-16）。"""
+    """向量库/embedding/Neo4j 逐层不可用：如实 skipped，语料层兜底 → 仍 indexed（A-16）。"""
     import kb.index_build as ib
 
     monkeypatch.setattr("kb.vector_store.ChunkVectorStore.available", lambda self: False)
@@ -215,7 +264,7 @@ def test_build_one_degrades_layer_by_layer(kb_doc_env, monkeypatch):
 
     result = ib.build_one("d1")
     assert result["status"] == "indexed"
-    assert "skipped: Milvus 不可用" == result["detail"]["vector"]
+    assert "skipped: 向量库不可用" == result["detail"]["vector"]
     assert "skipped: Neo4j 不可用" in str(result["detail"]["graph"])
 
 

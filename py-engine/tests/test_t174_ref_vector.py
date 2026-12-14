@@ -6,7 +6,7 @@ search_ref_vectors（rank 映射/失败空 dict）、delete_ref_vector、select_
 （同 grade 内 RRF 重排/type_matched 权威仍居首/向量扩召回 weak+ALLOW_WEAK 两态/默认关
 逐字节旧行为/active 集合过滤）。
 
-vector store 用 fake MilvusClient 注入（ChunkVectorStore(client=...)）；embed_texts
+vector store 用 fake psycopg 连接注入（ChunkVectorStore(client=...)，ADR-020 pgvector 形）；embed_texts
 monkeypatch；select_reference 走 file 源 tmp 目录（沿 test_reference_governance 桩法），
 REF_VECTOR_ENABLED 经 monkeypatch app_config 开关。
 """
@@ -26,34 +26,54 @@ from cad_engine.reference import CodeSearchService, REASON_NO_MATCH, REASON_WEAK
 
 
 # ----------------------------------------------------------------------
-# fake MilvusClient
+# fake psycopg 连接（pgvector 形）
 # ----------------------------------------------------------------------
-class FakeMilvus:
-    def __init__(self, with_collection=True, hits=None):
-        self.with_collection = with_collection
-        self._hits = hits or []
-        self.deleted: list[str] = []
-        self.inserted: list[list[dict]] = []
+class FakePg:
+    """psycopg.Connection 形 fake：检索返回预置行，记录 DELETE/INSERT。"""
 
-    def has_collection(self, name):
-        return self.with_collection
+    def __init__(self, hits=None):
+        self._hits = hits or []  # 行 dict：chunk_key/doc_id/location/text/score
+        self.deletes: list[tuple] = []
+        self.inserted: list[list[tuple]] = []
+        self._result: list = []
 
-    def delete(self, collection, filter):
-        self.deleted.append(filter)
+    def cursor(self):
+        conn = self
 
-    def insert(self, collection, rows):
-        self.inserted.append(rows)
-        return {"insert_count": len(rows)}
+        class _Cur:
+            def __enter__(self):
+                return self
 
-    def query(self, collection, filter, output_fields=None):
-        return []
+            def __exit__(self, *a):
+                return False
 
-    def search(self, collection, data, limit, filter=None, output_fields=None):
-        class _Hit(dict):
-            def get(self, k, d=None):
-                return dict.get(self, k, d)
+            def execute(self, sql, params=None):
+                s = " ".join(sql.split())
+                if s.startswith("SELECT chunk_key"):
+                    conn._result = [dict(h) for h in conn._hits[:params[-1]]]
+                elif s.startswith("SELECT count("):
+                    conn._result = [{"n": 1}]  # 假设有行可删，让 DELETE 路径执行
+                elif s.startswith("DELETE"):
+                    conn.deletes.append(tuple(params))
+                else:
+                    conn._result = []
 
-        return [[_Hit(h) for h in self._hits[:limit]]]
+            def executemany(self, sql, rows):
+                conn.executemany(sql, rows)
+
+            def fetchone(self):
+                return (conn._result or [None])[0]
+
+            def fetchall(self):
+                return list(conn._result)
+
+        return _Cur()
+
+    def executemany(self, sql, rows):
+        self.inserted.append([tuple(r) for r in rows])
+
+    def commit(self):
+        pass
 
 
 def patch_store(monkeypatch, fake):
@@ -77,28 +97,28 @@ ROW = {"ref_id": "transducer_array", "version": 2, "title": "换能器基阵",
 
 class TestSyncRefVector:
     def test_upsert_row_shape(self, monkeypatch):
-        fake = FakeMilvus()
+        fake = FakePg()
         patch_store(monkeypatch, fake)
         patch_embed(monkeypatch, [[0.1] * 4])
         assert ref_vector.sync_ref_vector(ROW, "import cadquery as cq\n# 基阵脚本") is True
-        assert fake.deleted == ['doc_id == "transducer_array"']  # 先删（版本替换幂等）
-        rows = fake.inserted[0]
-        assert rows[0]["doc_id"] == "transducer_array"
-        assert rows[0]["location"] == "v2"
-        assert rows[0]["chunk_key"] == "transducer_array:0"
+        assert fake.deletes == [("t174", "transducer_array")]  # 先删（版本替换幂等）
+        rows = fake.inserted[0]  # (collection, chunk_key, vec_str, doc_id, location, text)
+        assert rows[0][3] == "transducer_array"
+        assert rows[0][4] == "v2"
+        assert rows[0][1] == "transducer_array:0"
 
     def test_embed_fail_false_no_raise(self, monkeypatch):
-        patch_store(monkeypatch, FakeMilvus())
+        patch_store(monkeypatch, FakePg())
         patch_embed(monkeypatch, None)
         assert ref_vector.sync_ref_vector(ROW, "content") is False  # 不抛（不阻塞入库）
 
     def test_embed_raise_caught(self, monkeypatch):
-        patch_store(monkeypatch, FakeMilvus())
+        patch_store(monkeypatch, FakePg())
         patch_embed(monkeypatch, lambda texts: (_ for _ in ()).throw(RuntimeError("down")))
         assert ref_vector.sync_ref_vector(ROW, "content") is False
 
     def test_empty_material_skipped(self, monkeypatch):
-        fake = FakeMilvus()
+        fake = FakePg()
         patch_store(monkeypatch, fake)
         patch_embed(monkeypatch, [[0.1] * 4])
         assert ref_vector.sync_ref_vector({"ref_id": "x", "version": 1}, "") is False
@@ -107,33 +127,33 @@ class TestSyncRefVector:
 
 class TestSearchRefVectors:
     def test_rank_map(self, monkeypatch):
-        fake = FakeMilvus(hits=[
-            {"entity": {"doc_id": "b"}, "distance": 0.9},
-            {"entity": {"doc_id": "a"}, "distance": 0.8},
-            {"entity": {"doc_id": "b"}, "distance": 0.7},  # 同 ref_id 重复取首个名次
+        fake = FakePg(hits=[
+            {"chunk_key": "b:0", "doc_id": "b", "location": "v1", "text": "", "score": 0.9},
+            {"chunk_key": "a:0", "doc_id": "a", "location": "v1", "text": "", "score": 0.8},
+            {"chunk_key": "b:1", "doc_id": "b", "location": "v1", "text": "", "score": 0.7},  # 同 ref_id 重复取首个名次
         ])
         patch_store(monkeypatch, fake)
         patch_embed(monkeypatch, [[0.1] * 4])
         ranks = ref_vector.search_ref_vectors("水听器阵列")
         assert ranks == {"b": (1, 0.9), "a": (2, 0.8)}
 
-    def test_no_collection_empty(self, monkeypatch):
-        patch_store(monkeypatch, FakeMilvus(with_collection=False))
+    def test_no_rows_empty(self, monkeypatch):
+        patch_store(monkeypatch, FakePg())  # 零命中（表缺失降级 [] 同语义）
         patch_embed(monkeypatch, [[0.1] * 4])
         assert ref_vector.search_ref_vectors("任意") == {}
 
     def test_embed_fail_empty(self, monkeypatch):
-        patch_store(monkeypatch, FakeMilvus())
+        patch_store(monkeypatch, FakePg())
         patch_embed(monkeypatch, None)
         assert ref_vector.search_ref_vectors("任意") == {}
 
 
 class TestDeleteRefVector:
     def test_delete_by_doc_id(self, monkeypatch):
-        fake = FakeMilvus()
+        fake = FakePg()
         patch_store(monkeypatch, fake)
         assert ref_vector.delete_ref_vector("towed") is True
-        assert fake.deleted == ['doc_id == "towed"']
+        assert fake.deletes == [("t174", "towed")]
 
     def test_fail_no_raise(self, monkeypatch):
         def boom():

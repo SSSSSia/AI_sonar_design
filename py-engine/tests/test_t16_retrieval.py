@@ -135,10 +135,10 @@ class TestGraphVectorMerge:
             [{"doc_id": "kb-graph", "location": "Parameter:阵元间距", "kind": "graph"}],
             [],  # T17.3 起 _try_neo4j 为 3 元组：第三位 = entity_hits（本用例空=既有语义锚）
         ))
-        monkeypatch.setattr(svc, "_try_milvus", lambda q, **kw: (
+        monkeypatch.setattr(svc, "_try_vector", lambda q, **kw: (
             "知识库向量检索结果（Milvus chunks）：\n\n[doc1#p3]\n拖曳线列阵由湿端与干端组成。",
             [{"doc_id": "doc1", "location": "p3"}],
-            [],  # U3.10（82ae35f）起 _try_milvus 为 3 元组：第三位 = 逐块命中 hits（A-16 不造分数）
+            [],  # U3.10（82ae35f）起 _try_vector 为 3 元组：第三位 = 逐块命中 hits（A-16 不造分数）
         ))
         r = svc.query("阵列组成")
         assert r.level == "vector+graph"
@@ -157,7 +157,7 @@ class TestGraphVectorMerge:
             [{"doc_id": "kb-graph", "location": "Parameter:阵元间距", "kind": "graph"}],
             [],  # T17.3 3 元组
         ))
-        monkeypatch.setattr(svc, "_try_milvus", lambda q, **kw: None)
+        monkeypatch.setattr(svc, "_try_vector", lambda q, **kw: None)
         r = svc.query("阵元间距")
         assert r.level == "graph"
         assert r.refs[0]["kind"] == "graph"
@@ -168,7 +168,7 @@ class TestGraphVectorMerge:
         svc.enable_kb_levels = True
         monkeypatch.setattr(svc, "_try_bm25", lambda q, **kw: None)  # T17.2 桩演进
         monkeypatch.setattr(svc, "_try_neo4j", lambda q, **kw: None)
-        monkeypatch.setattr(svc, "_try_milvus", lambda q, **kw: None)
+        monkeypatch.setattr(svc, "_try_vector", lambda q, **kw: None)
         r = svc.query("拖曳线列阵声呐 阵列传感器")
         assert r.level == "text"
         # 子集检查：bm25 启用时 degraded 另含 "bm25"（T17.2），关闭态不含——两者皆通过

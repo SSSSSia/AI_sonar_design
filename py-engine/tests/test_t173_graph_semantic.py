@@ -387,7 +387,7 @@ def make_svc_full(tmp_path: Path, monkeypatch, bm25=None, vector=None, graph=Non
     svc.sdk = None
     svc.enable_kb_levels = True
     monkeypatch.setattr(svc, "_try_bm25", lambda q, **kw: bm25)
-    monkeypatch.setattr(svc, "_try_milvus", lambda q, **kw: vector)
+    monkeypatch.setattr(svc, "_try_vector", lambda q, **kw: vector)
     monkeypatch.setattr(svc, "_try_neo4j", lambda q, **kw: graph)
     return svc
 

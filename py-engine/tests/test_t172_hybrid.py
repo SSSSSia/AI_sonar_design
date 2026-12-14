@@ -4,7 +4,7 @@
 覆盖：_rrf_fuse 纯函数（重叠文档排序在先 / k=60 数值 / 重复 identity 防御）、level 命中
 矩阵（hybrid / bm25 / hybrid+graph / bm25+graph 新增 + vector / vector+graph / graph / text
 既有级不变）、paths/ranks 诚实透传、bm25_enabled=False 关闭态逐字节回归（回滚保证）、
-kb_cache_key fusion 参数。全部桩 _try_neo4j/_try_milvus/_try_bm25（不触真库/真 Milvus/真语料）。
+kb_cache_key fusion 参数。全部桩 _try_neo4j/_try_vector/_try_bm25（不触真库/真向量库/真语料）。
 
 隔离双保险：①_bypass_l1_cache（test_t16 同款，60s 重连窗口内读写全旁路）②每用例唯一
 query 串——本套件单进程可能超 60s（graphrag SDK 重 import），窗口后 _get_client 会重连
@@ -64,7 +64,7 @@ B_TUP = ("知识库稀疏检索结果（BM25）：\n\n[d2#p2]\n稀疏命中二",
 
 def stub_paths(monkeypatch, svc, bm25=None, vector=None, graph=None):
     monkeypatch.setattr(svc, "_try_bm25", lambda q, **kw: bm25)
-    monkeypatch.setattr(svc, "_try_milvus", lambda q, **kw: vector)
+    monkeypatch.setattr(svc, "_try_vector", lambda q, **kw: vector)
     monkeypatch.setattr(svc, "_try_neo4j", lambda q, **kw: graph)
 
 
@@ -190,7 +190,7 @@ class TestLevelMatrix:
             return B_TUP
 
         monkeypatch.setattr(svc, "_try_bm25", _bm25)
-        monkeypatch.setattr(svc, "_try_milvus", lambda q, **kw: V_TUP)
+        monkeypatch.setattr(svc, "_try_vector", lambda q, **kw: V_TUP)
         monkeypatch.setattr(svc, "_try_neo4j", lambda q, **kw: GRAPH_HIT)
         r = svc.query("阵元间距@t172-disabled")
         assert called["n"] == 0  # 关闭态不尝试

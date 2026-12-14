@@ -302,7 +302,7 @@ def knowledge_status() -> dict[str, Any]:
     if svc.enable_kb_levels:
         from kb.vector_store import ChunkVectorStore
 
-        status["milvus_available"] = ChunkVectorStore().available()
+        status["vector_available"] = ChunkVectorStore().available()
         try:
             from storage.neo4j_store import Neo4jStore
 

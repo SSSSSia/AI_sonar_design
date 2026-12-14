@@ -93,14 +93,14 @@ REF_SOURCE = _env("REF_SOURCE", "file").strip().lower()
 REF_MATCH_ALLOW_WEAK = _env("REF_MATCH_ALLOW_WEAK", "0").lower() in ("1", "true", "yes")
 # 匹配入选阈值（标题信号与关键词各 0.5 加权；达阈值但标题未命中=weak_keyword）
 REF_MATCH_MIN_SCORE = float(_env("REF_MATCH_MIN_SCORE", "0.05"))
-# 范例库向量检索（T17.4，ADR-016 §4）：confirm 时 embed 入 Milvus ref_scripts_vec 集合，
+# 范例库向量检索（T17.4，ADR-016 §4）：confirm 时 embed 入 pgvector ref_scripts_vec 集合，
 # select_reference 词法分+向量分 RRF 合成排序（type_matched 权威优先不变，向量只扩召回不改判分）。
 # **默认关**——参考域错域静默注入是历史原罪（A0-2 止血对象），生产启用留 T16.2 B2 选例实验
 # 评审决定（与 REF_SOURCE=db 默认 file 同构）；关闭=检索行为与纯词法逐字节一致
 REF_VECTOR_ENABLED = _env("REF_VECTOR_ENABLED", "0").lower() in ("1", "true", "yes")
 KB_REF_VECTOR_COLLECTION = _env("KB_REF_VECTOR_COLLECTION", "ref_scripts_vec")
 # 范例库视觉通道（T17.5，ADR-016 §5，caption-then-embed）：confirm 时沙箱重放出 STEP→三视图
-# PNG→MinIO→VLM 中文 caption（人工可核对，存 Milvus text 字段）→embedding 入 ref_visuals 集合；
+# PNG→MinIO→VLM 中文 caption（人工可核对，存 vec_store.text 字段）→embedding 入 ref_visuals 集合；
 # 图片查询 API（POST /kb/references/search-by-image）。**默认关**（同上参考域纪律）；
 # caption 每范例一次+查询一次量级（成本可控）
 REF_VISUAL_ENABLED = _env("REF_VISUAL_ENABLED", "0").lower() in ("1", "true", "yes")
@@ -145,9 +145,8 @@ KB_CHUNK_SIZE = int(_env("KB_CHUNK_SIZE", "800"))         # 分块目标字符�
 KB_CHUNK_OVERLAP = int(_env("KB_CHUNK_OVERLAP", "150"))   # 分块重叠字符数（§6 ③ 可调）
 KB_EMBED_MODEL = _env("KB_EMBED_MODEL", "BAAI/bge-m3")    # 向量模型（settings.yaml 同款）
 KB_EMBED_DIM = int(_env("KB_EMBED_DIM", "1024"))          # bge-m3 维度
-KB_MILVUS_URI = _env("KB_MILVUS_URI", f"http://localhost:{_env('MILVUS_PORT', '19530')}")
-KB_MILVUS_COLLECTION = _env("KB_MILVUS_COLLECTION", "kb_chunks")
-# 检索 KB 扩展级开关（graph=自建 Neo4j 实体层 / vector=Milvus）：A-14 三级降级的完整形态
+KB_MILVUS_COLLECTION = _env("KB_MILVUS_COLLECTION", "kb_chunks")  # 向量集合名（pgvector vec_store.collection 判别列，ADR-020）
+# 检索 KB 扩展级开关（graph=自建 Neo4j 实体层 / vector=pgvector）：A-14 三级降级的完整形态
 KB_RETRIEVAL_LEVELS = _env("KB_RETRIEVAL_LEVELS", "1")
 # BM25 稀疏路开关（T17.2，ADR-016 §2）：bm25+vector 双路 RRF 融合（kb/bm25.py）；关闭=融合层
 # 不尝试不降级不记，检索链行为与 T17.1 前逐字节一致（回滚保证）；缓存键随之切换（融合指纹）

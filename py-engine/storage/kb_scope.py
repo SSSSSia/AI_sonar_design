@@ -21,7 +21,7 @@ _scope_cache: dict[str, Any] = {"key": None, "doc_ids": None, "loaded_at": 0.0}
 
 
 def resolve_doc_ids(kb_ids: Optional[list[str]] = None) -> list[str]:
-    """解析允许检索的 doc_id 集合。排序稳定（缓存键 + Milvus/Neo4j 过滤表达式稳定）。"""
+    """解析允许检索的 doc_id 集合。排序稳定（缓存键 + 向量/Neo4j 过滤链路稳定）。"""
     key = ",".join(sorted(kb_ids)) if kb_ids else ""
     now = time.time()
     cached = _scope_cache.get("key") == key and now - _scope_cache["loaded_at"] < _TTL_SECONDS

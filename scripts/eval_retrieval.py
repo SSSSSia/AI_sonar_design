@@ -2,9 +2,9 @@
 """T17.7 检索评测 harness（PHASE-017 收官；毕设对照实验数据）。
 
 五配置对照（同一评测集，指标 Recall@5 / MRR / nDCG@5 + 延迟 P50/P95）：
-  vector       = GraphRAGService._try_milvus 单路（sdk=None 确定性跳过 SDK 级——SDK 不在对照范围，如实）
+  vector       = GraphRAGService._try_vector 单路（sdk=None 确定性跳过 SDK 级——SDK 不在对照范围，如实）
   bm25         = kb.bm25.bm25_search 单路
-  hybrid       = _try_bm25 + _try_milvus + _rrf_fuse 直连组合（纯 hybrid 无图路）
+  hybrid       = _try_bm25 + _try_vector + _rrf_fuse 直连组合（纯 hybrid 无图路）
   hybrid+graph = 全链 service.query()（graph 实体项 kind=graph 不计入 chunk 指标，如实过滤）
   +visual      = search_visual_by_image 图片集（正例自检索 + 未入库候选负例分离 → CLIP 判据）
 
@@ -43,7 +43,7 @@ def hit_ids(hits: list[dict]) -> list[str]:
 
 
 def run_vector(svc: GraphRAGService, q: str) -> list[dict]:
-    out = svc._try_milvus(q)
+    out = svc._try_vector(q)
     return out[2][:10] if out else []
 
 
@@ -53,7 +53,7 @@ def run_bm25(svc: GraphRAGService, q: str) -> list[dict]:  # noqa: ARG001
 
 def run_hybrid(svc: GraphRAGService, q: str) -> list[dict]:
     b = svc._try_bm25(q)
-    v = svc._try_milvus(q)
+    v = svc._try_vector(q)
     if b is None and v is None:
         return []
     fused = _rrf_fuse(b[2] if b else [], v[2] if v else [])

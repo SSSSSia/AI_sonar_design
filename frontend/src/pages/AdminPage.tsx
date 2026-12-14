@@ -348,7 +348,7 @@ export default function AdminPage() {
           rowKey="k" size="small" pagination={false}
           dataSource={[
             { k: '图谱级检索', v: kb.neo4j_available === undefined ? '—' : kb.neo4j_available },
-            { k: '向量级检索（Milvus）', v: kb.milvus_available === undefined ? '—' : kb.milvus_available },
+            { k: '向量级检索（pgvector）', v: kb.vector_available === undefined ? '—' : kb.vector_available },
             { k: 'GraphRAG SDK（可选重路径）', v: kb.graphrag_sdk === undefined ? '—' : kb.graphrag_sdk },
             { k: '动态语料（文本级）', v: `${kb.dynamic_corpus_chunks ?? '—'} 块` },
             { k: '知识文档', v: `${kb.documents ?? '—'} 个` },

@@ -1,7 +1,7 @@
 """KB 索引构建编排（T3.2，§6 ⑤⑥，celery 任务 sonarcad.kb_build 的主体）。
 
 三层构建逐层独立、逐层如实记录（A-16，不伪造成功）：
-  ① 向量层：chunks → embedding(bge-m3) → Milvus upsert（按 doc_id 先删后插，增量）
+  ① 向量层：chunks → embedding(bge-m3) → pgvector upsert（按 doc_id 先删后插，增量）
   ② 图谱层：confirmed 抽取 → Neo4j MERGE（节点带 source_doc，删除文档时标 deprecated）
   ③ 语料层：indexed 文档 chunks → 检索文本级动态语料（GraphRAGService.refresh_dynamic_corpus）
 某层不可用 → 该层跳过/失败如实写入 build_detail，其余层继续；全部层失败则 doc 状态如实回退。
@@ -101,7 +101,7 @@ def build_one(doc_id: str) -> dict[str, Any]:
 
         vs = ChunkVectorStore()
         if not vs.available():
-            detail["vector"] = "skipped: Milvus 不可用"
+            detail["vector"] = "skipped: 向量库不可用"
         else:
             vectors = embed_texts([c["text"] for c in chunks])
             if vectors is None:
@@ -180,10 +180,10 @@ def build_documents(doc_ids: list[str] | None = None) -> dict[str, Any]:
 
 
 def delete_doc_vectors(doc_id: str) -> int | str:
-    """删除文档的向量挂载（§6 ⑦ 清理）。Milvus 不可用返回 'skipped'。"""
+    """删除文档的向量挂载（§6 ⑦ 清理）。向量库不可用返回 'skipped'。"""
     from kb.vector_store import ChunkVectorStore
 
     vs = ChunkVectorStore()
     if not vs.available():
-        return "skipped: Milvus 不可用"
+        return "skipped: 向量库不可用"
     return vs.delete_doc(doc_id)
