@@ -233,11 +233,11 @@ export function ModelTab({ sessionId, ir3, ir3Version, ir2Version, ir4Version }:
                 makeDefault
                 mouseButtons={{ LEFT: MOUSE.ROTATE, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.PAN }}
               />
-              <gridHelper args={[100, 20, '#1e293b', '#132038']} />
+              <gridHelper args={[100, 20, '#94a3b8', '#cbd5e1']} />
             </Canvas>
             <div style={{
               position: 'absolute', left: 8, bottom: 8, pointerEvents: 'none',
-              background: 'rgba(255,255,255,0.82)', borderRadius: 6, padding: '2px 8px',
+              background: 'var(--panel)', border: '1px solid var(--border)', borderRadius: 6, padding: '2px 8px',
               fontSize: 11, color: 'var(--text-2)',
             }}>
               左键旋转 · 右键/中键拖动平移 · 滚轮缩放

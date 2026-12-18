@@ -8,7 +8,7 @@ import { useLogStore, type SessionLogLine } from '../../stores/logStore'
 import { ir1Degraded, normalizeMissingItems } from '../../lib/stageLabel'
 
 const LOG_LEVEL_COLOR: Record<string, string> = {
-  debug: '#64748b', info: '#94a3b8', ok: '#10b981', warn: '#f59e0b', error: '#ef4444',
+  debug: 'var(--text-3)', info: 'var(--text-2)', ok: 'var(--ok)', warn: 'var(--warn)', error: 'var(--err)',
 }
 
 /** 历史留存 + 实时流合并（按时间+文本去重；历史在前，可单测）。 */
@@ -33,7 +33,7 @@ function logLine(at: number, level: string, text: string, key: string) {
   return (
     <div key={key}>
       <span style={{ color: 'var(--text-3)', marginRight: 8 }}>{dayjs(at).format('HH:mm:ss')}</span>
-      <span style={{ color: LOG_LEVEL_COLOR[level] ?? '#94a3b8' }}>{text}</span>
+      <span style={{ color: LOG_LEVEL_COLOR[level] ?? 'var(--text-2)' }}>{text}</span>
     </div>
   )
 }
@@ -226,7 +226,7 @@ function KnowledgeRetrievalCard({ ir1, sessionKbNames }: { ir1: Ir1 | null; sess
     <Card title="知识检索" size="small">
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {summary.fallbackAll && (
-          <div style={{ borderLeft: '3px solid #f59e0b', background: 'rgba(245,158,11,.10)', padding: '6px 10px', fontSize: 12, borderRadius: 4 }}>
+          <div style={{ borderLeft: '3px solid var(--warn)', background: 'rgba(217,119,6,.10)', padding: '6px 10px', fontSize: 12, borderRadius: 4 }}>
             Agent 在各知识库均未发现相关内容，已回退到全部知识库检索（如实标注）。
           </div>
         )}
@@ -380,7 +380,7 @@ export function OverviewTab({
               const { cause, dims } = normalizeMissingItems(ir1.missing_items)
               if (dims.length === 0 && !cause) return null
               return (
-                <div style={{ marginTop: 10, borderLeft: '3px solid #f59e0b', background: 'rgba(245,158,11,.10)', padding: '6px 10px', fontSize: 12, borderRadius: 4 }}>
+                <div style={{ marginTop: 10, borderLeft: '3px solid var(--warn)', background: 'rgba(217,119,6,.10)', padding: '6px 10px', fontSize: 12, borderRadius: 4 }}>
                   <b>{cause ?? '缺失项（如实）'}：</b>
                   <ul style={{ margin: '4px 0 0', paddingLeft: 16 }}>
                     {dims.map((d) => <li key={d}>{d}</li>)}

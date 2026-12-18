@@ -40,7 +40,7 @@ function BaseListPane({ bases, activeKey, onPick, loading, onCreate }: {
           onClick={() => onPick('pool')}
           style={{
             padding: '8px 10px', borderRadius: 6, cursor: 'pointer', fontSize: 13,
-            background: activeKey === 'pool' ? '#eef1f6' : 'transparent',
+            background: activeKey === 'pool' ? 'var(--accent-bg)' : 'transparent',
           }}
         >
           <div style={{ fontWeight: activeKey === 'pool' ? 600 : 400 }}>文档池</div>
@@ -53,7 +53,7 @@ function BaseListPane({ bases, activeKey, onPick, loading, onCreate }: {
             onClick={() => onPick(b.id)}
             style={{
               padding: '8px 10px', borderRadius: 6, cursor: 'pointer',
-              background: activeKey === b.id ? '#eef1f6' : 'transparent',
+              background: activeKey === b.id ? 'var(--accent-bg)' : 'transparent',
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

@@ -1,7 +1,7 @@
 /**
  * ECharts 轻封装（ADR-012 UI-2 仪表盘/报告图表）：
  * 按需注册（Line/Bar/Pie + Grid/Tooltip/Legend + Canvas）控制包体；
- * 深色主题配色与 styles/theme.css token 同源；容器尺寸变化自动 resize。
+ * 浅色主题配色与 styles/theme.css token 同源（ADR-021）；容器尺寸变化自动 resize。
  * 仅本组件触达 echarts，vendor-echarts 分包随引用页面 lazy 加载。
  *
  * ⚠ 使用铁律（UI-1 实翻车的弧段不渲染 bug）：
@@ -18,17 +18,17 @@ import type { EChartsCoreOption } from 'echarts/core'
 
 echarts.use([BarChart, LineChart, PieChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 
-/** 图表语义色（与 theme.css --accent/--ok/--warn/--err/--info 一致；青色仅表交互/强调序列） */
+/** 图表语义色（与 theme.css --accent/--ok/--warn/--err/--info 一致；青-蓝仅表交互/强调序列） */
 export const CHART_COLORS = {
-  accent: '#06b6d4',
-  accent2: '#0ea5e9',
-  ok: '#10b981',
-  warn: '#f59e0b',
-  err: '#ef4444',
-  info: '#8b5cf6',
-  text3: '#64748b',
-  text2: '#94a3b8',
-  split: 'rgba(148, 163, 184, .16)',
+  accent: '#0e7490',
+  accent2: '#0891b2',
+  ok: '#059669',
+  warn: '#d97706',
+  err: '#dc2626',
+  info: '#0369a1',
+  text3: '#94a3b8',
+  text2: '#475569',
+  split: 'rgba(100, 116, 139, .18)',
 } as const
 
 interface EChartProps {

@@ -118,7 +118,7 @@ export function RegistryTab() {
           render: (_, r) => {
             const e = String(r.expr ?? '').trim()
             return e
-              ? <span style={{ fontFamily: 'monospace', fontSize: 11.5, color: '#1f6feb' }}>{e}</span>
+              ? <span style={{ fontFamily: 'monospace', fontSize: 11.5, color: 'var(--info)' }}>{e}</span>
               : <span style={{ color: 'var(--text-3)' }}>仅登记（提示性）</span>
           },
         },
@@ -221,7 +221,7 @@ export function RegistryTab() {
       styles={{ body: { padding: 0 } }}
     >
       {kind === 'standards' && rows.length === 0 && (
-        <div style={{ margin: '10px 16px', borderLeft: '3px solid #f59e0b', background: 'rgba(245,158,11,.10)', padding: '8px 12px', fontSize: 12, borderRadius: 4 }}>
+        <div style={{ margin: '10px 16px', borderLeft: '3px solid var(--warn)', background: 'rgba(217,119,6,.10)', padding: '8px 12px', fontSize: 12, borderRadius: 4 }}>
           军标库空态（如实）：当前 0 条，A4 对 standard 参数相关检查如实标「待补」；录入带判定表达式的条目后自动参与校验（首批演示条目见 deploy/seed/demo_standards.sql）。
         </div>
       )}

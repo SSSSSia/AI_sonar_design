@@ -5,11 +5,12 @@ import * as d3 from 'd3'
 import { getGraph, getNeighborhood, type GraphData } from '../../api/kb'
 
 // 实体类型键 = Neo4j label（与后端图谱写入一致，2026-09-18 实测采样对齐）；图表数据编码色。
-// 深色底适配（ADR-011）：高亮度节点色系；SVG 属性不支持 CSS 变量，此处用与 theme.css 同源的真实色值。
+// 浅色底适配（ADR-021）：加深节点色系保证白底可读；SVG 属性不支持 CSS 变量，
+// 此处用与 theme.css 同源的真实色值。
 const TYPE_COLOR: Record<string, string> = {
-  SonarSystem: '#22d3ee', DesignCase: '#fbbf24', DesignConstraint: '#ef4444',
-  DesignParameter: '#f59e0b', PerformanceIndicator: '#2dd4bf', Algorithm: '#34d399',
-  Component: '#3b82f6', StructuralModule: '#a78bfa', CADModelingStandard: '#94a3b8',
+  SonarSystem: '#0e7490', DesignCase: '#b45309', DesignConstraint: '#dc2626',
+  DesignParameter: '#d97706', PerformanceIndicator: '#0d9488', Algorithm: '#059669',
+  Component: '#2563eb', StructuralModule: '#7c3aed', CADModelingStandard: '#64748b',
 }
 
 // 图例中文名（审查 P2-9）：保留英文键做匹配，展示层全部中文
@@ -84,7 +85,7 @@ export function GraphTab() {
 
     const link = g.append('g')
       .selectAll<SVGLineElement, Link>('line').data(links).join('line')
-      .attr('stroke', 'rgba(148,163,184,.28)').attr('stroke-width', 1)
+      .attr('stroke', 'rgba(100,116,139,.30)').attr('stroke-width', 1)
 
     const node = g.append('g')
       .selectAll<SVGGElement, Node>('g').data(nodes).join('g')
@@ -93,14 +94,14 @@ export function GraphTab() {
 
     node.append('circle')
       .attr('r', 7)
-      .attr('fill', (d) => (d.deprecated ? '#475569' : TYPE_COLOR[nodeType(d)] ?? '#64748b'))
-      .attr('stroke', '#070f1e').attr('stroke-width', 1.5)
+      .attr('fill', (d) => (d.deprecated ? '#94a3b8' : TYPE_COLOR[nodeType(d)] ?? '#64748b'))
+      .attr('stroke', '#ffffff').attr('stroke-width', 1.5)
     node.append('text')
       .text((d) => (d.name || d.label).slice(0, 10))
       .attr('x', 0).attr('y', 18)
       .attr('text-anchor', 'middle')
       .attr('font-size', 9.5)
-      .attr('fill', '#94a3b8')
+      .attr('fill', '#64748b')
 
     node.call(d3.drag<SVGGElement, Node>()
       .on('start', (ev, d) => { if (!ev.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y })
@@ -142,10 +143,10 @@ export function GraphTab() {
       <div ref={wrapRef} style={{ position: 'relative' }}>
         <Spin spinning={overview.isLoading || loading} tip="加载图谱…">
           <div style={{ minHeight: 460 }}>
-            <svg ref={svgRef} style={{ width: '100%', display: 'block', background: '#081221', borderRadius: 8, minHeight: 460 }} />
+            <svg ref={svgRef} style={{ width: '100%', display: 'block', background: '#f8fafc', borderRadius: 8, minHeight: 460 }} />
           </div>
         </Spin>
-        <div style={{ position: 'absolute', left: 10, bottom: 8, display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 10.5, color: '#94a3b8', background: 'rgba(7,15,30,.85)', padding: '3px 8px', borderRadius: 6 }}>
+        <div style={{ position: 'absolute', left: 10, bottom: 8, display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 10.5, color: '#475569', background: 'rgba(255,255,255,.92)', border: '1px solid var(--border)', padding: '3px 8px', borderRadius: 6 }}>
           {legend.map(([t, c]) => <span key={t}><span style={{ display: 'inline-block', width: 9, height: 9, borderRadius: 5, background: c, marginRight: 3 }} />{TYPE_CN[t] ?? t}</span>)}
         </div>
         {overview.data?.truncated && <div style={{ position: 'absolute', right: 10, top: 8 }}><Tag>已采样 {graph?.nodes.length}/全量</Tag></div>}

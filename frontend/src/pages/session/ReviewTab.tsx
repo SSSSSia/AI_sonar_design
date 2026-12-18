@@ -76,7 +76,7 @@ function ProposalCard({ sessionId }: { sessionId: string }) {
     { title: '参数', dataIndex: 'param_name', width: 150, render: (v, r) => <span>{v}<Typography.Text type="secondary" style={{ fontSize: 11, marginLeft: 6 }}>{r.param_id}</Typography.Text></span> },
     { title: '轮次', dataIndex: 'round_no', width: 60, render: (v) => `r${v}` },
     { title: '原登记值', width: 110, render: (_, r) => `${r.old_value} ${r.unit}` },
-    { title: '实测值', width: 110, render: (_, r) => <b style={{ color: '#ef4444' }}>{r.new_value} {r.unit}</b> },
+    { title: '实测值', width: 110, render: (_, r) => <b style={{ color: 'var(--err)' }}>{r.new_value} {r.unit}</b> },
     { title: '偏差', dataIndex: 'delta_pct', width: 80, render: (v) => <Tag color={v >= 20 ? 'red' : 'orange'}>+{v}%</Tag> },
     { title: '状态', dataIndex: 'status', width: 90, render: (s) => s === 'proposed' ? <Tag color="gold">待确认</Tag> : s === 'applied' ? <Tag color="green">已回写</Tag> : <Tag>已忽略</Tag> },
     {
@@ -560,7 +560,7 @@ export function ReviewTab({
               </Space>
             </div>
             {gate === 'gate2' && decision === 'approved' && ir4?.overall === 'fail' && (
-              <div style={{ gridColumn: '1 / -1', border: '1px solid rgba(239,68,68,.4)', borderRadius: 8, padding: '10px 12px' }}>
+              <div style={{ gridColumn: '1 / -1', border: '1px solid rgba(220,38,38,.4)', borderRadius: 8, padding: '10px 12px' }}>
                 <Alert
                   type="error" showIcon style={{ marginBottom: 8 }}
                   message={`IR4 总体结论为 fail（${errCount} 项 error）——按 ADR-014 §5，批准必须携带显式人工例外，不得静默放行`}
@@ -788,7 +788,7 @@ function VisionCheckCard({ sessionId, vc, ir3Version }: {
             </Typography.Text>
           )}
           <div style={{
-            fontSize: 12.5, color: 'var(--text-2)', background: 'var(--card-deep, rgba(255,255,255,.02))',
+            fontSize: 12.5, color: 'var(--text-2)', background: 'var(--bg-deep)',
             border: '1px solid var(--hairline)', borderRadius: 6, padding: '8px 12px',
             whiteSpace: 'pre-wrap', wordBreak: 'break-word',
           }}>
@@ -889,7 +889,7 @@ function ComboCard({ sessionId, reviews, versions, ir1, ir2, ir4 }: {
           </Typography.Text>{' '}
           <Tag color={overallColor}>{String(policy?.ir4_overall ?? 'unknown')}</Tag>
           {exception?.granted && (
-            <Typography.Text style={{ fontSize: 12.5, color: '#ef4444' }}>
+            <Typography.Text style={{ fontSize: 12.5, color: 'var(--err)' }}>
               人工例外已授予：{exception.reason}
             </Typography.Text>
           )}

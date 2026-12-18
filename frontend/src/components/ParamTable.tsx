@@ -97,7 +97,7 @@ export function ParamTable({ params, onTrace, onKbRef }: {
       scroll={{ x: 720 }}
       onRow={(r) => ({
         onClick: () => onTrace(r),
-        style: { cursor: 'pointer', background: hover === r.id ? 'rgba(6,182,212,.06)' : undefined },
+        style: { cursor: 'pointer', background: hover === r.id ? 'var(--accent-bg)' : undefined },
         onMouseEnter: () => setHover(r.id),
         onMouseLeave: () => setHover(null),
       })}

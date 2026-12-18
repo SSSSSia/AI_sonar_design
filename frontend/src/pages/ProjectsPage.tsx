@@ -17,23 +17,23 @@ import { hasAnyRole, useAuthStore } from '../stores/authStore'
 dayjs.extend(relativeTime)
 
 /**
- * 项目管理页（2026-09-20 视觉重塑；2026-10-10 深色科技风改版 ADR-011）：
+ * 项目管理页（2026-09-20 视觉重塑；2026-12-18 浅色现代工程改版 ADR-021）：
  * 声呐环形卡片网格，不再是通用 CRUD 表格。
- * 卡片信息层级：品牌环 + 名称/代号 → 说明 → 会话数 + 五态统计格 → 完成度发光进度条
+ * 卡片信息层级：品牌环 + 名称/代号 → 说明 → 会话数 + 五态统计格 → 完成度进度条
  * → 最近活动 → 操作行（查看会话 / 新建会话 / 更多）。
- * 视觉约束（宪法 §7.3 + ADR-011）：交互青仅用于可操作元素；状态色沿用语义四色，
- * 光晕限定于运行中状态点与完成度进度条。
+ * 视觉约束（宪法 §7.3 + ADR-021）：交互青-蓝仅用于可操作元素；状态色沿用语义四色，
+ * 装饰克制（无光晕/无渐变）。
  */
 
 const STATUS_DOT: Record<string, { color: string; label: string }> = {
-  running: { color: '#06b6d4', label: '运行中' },
-  paused: { color: '#f59e0b', label: '待审阅' },
-  completed: { color: '#10b981', label: '已完成' },
-  failed: { color: '#ef4444', label: '失败' },
-  pending: { color: '#64748b', label: '待启动' },
+  running: { color: 'var(--accent)', label: '运行中' },
+  paused: { color: 'var(--warn)', label: '待审阅' },
+  completed: { color: 'var(--ok)', label: '已完成' },
+  failed: { color: 'var(--err)', label: '失败' },
+  pending: { color: 'var(--text-3)', label: '待启动' },
 }
 
-/** 完成度发光进度条（ADR-011 装饰限定）：completed/total 派生，无会话时不渲染 */
+/** 完成度进度条（ADR-021 克制版）：completed/total 派生，无会话时不渲染 */
 function DoneProgress({ total, done }: { total: number; done: number }) {
   if (total === 0) return null
   const pct = Math.round((done / total) * 100)
@@ -41,15 +41,15 @@ function DoneProgress({ total, done }: { total: number; done: number }) {
     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
       <div
         style={{
-          flex: 1, height: 5, borderRadius: 3, background: 'rgba(255,255,255,.08)', overflow: 'hidden',
+          flex: 1, height: 5, borderRadius: 3, background: 'var(--bg-deep)', overflow: 'hidden',
+          border: '1px solid var(--hairline)',
         }}
         role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="完成度"
       >
         <div
           style={{
             width: `${pct}%`, height: '100%', borderRadius: 3,
-            background: 'linear-gradient(135deg, #0ea5e9, #06b6d4)',
-            boxShadow: '0 0 8px rgba(6,182,212,.5)',
+            background: 'var(--grad-primary)',
           }}
         />
       </div>
@@ -81,13 +81,13 @@ function ProjectCard({ p, canManage, isAdmin, onView, onNewSession, onEdit, onMe
   return (
     <div
       style={{
-        border: `1px solid ${selected ? 'rgba(6,182,212,.55)' : 'var(--border)'}`, borderRadius: 8, padding: '16px 18px 14px',
+        border: `1px solid ${selected ? 'rgba(14,116,144,.55)' : 'var(--border)'}`, borderRadius: 8, padding: '16px 18px 14px',
         display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0,
-        background: selected ? 'var(--accent-bg)' : 'var(--card-grad)', transition: 'border-color .18s',
+        background: selected ? 'var(--accent-bg)' : 'var(--card)', boxShadow: 'var(--shadow-card)', transition: 'border-color .18s',
         position: 'relative',
       }}
-      onMouseEnter={(e) => { e.currentTarget.style.borderColor = 'rgba(6,182,212,.45)' }}
-      onMouseLeave={(e) => { e.currentTarget.style.borderColor = selected ? 'rgba(6,182,212,.55)' : 'var(--border)' }}
+      onMouseEnter={(e) => { e.currentTarget.style.borderColor = 'rgba(14,116,144,.45)' }}
+      onMouseLeave={(e) => { e.currentTarget.style.borderColor = selected ? 'rgba(14,116,144,.55)' : 'var(--border)' }}
     >
       {selectable && (
         <div style={{ position: 'absolute', top: 10, right: 10, zIndex: 2 }} onClick={(e) => e.stopPropagation()}>
@@ -128,7 +128,7 @@ function ProjectCard({ p, canManage, isAdmin, onView, onNewSession, onEdit, onMe
                 key={k}
                 style={{
                   textAlign: 'center', padding: '6px 0 5px', borderRadius: 6,
-                  background: on ? 'rgba(255,255,255,.04)' : 'transparent',
+                  background: on ? 'var(--bg-deep)' : 'transparent',
                   border: `1px solid ${on ? 'var(--border)' : 'transparent'}`,
                 }}
               >
@@ -371,7 +371,7 @@ export default function ProjectsPage() {
                 display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6,
                 transition: 'border-color .18s',
               }}
-              onMouseEnter={(e) => { e.currentTarget.style.borderColor = '#06b6d4'; e.currentTarget.style.color = '#06b6d4' }}
+              onMouseEnter={(e) => { e.currentTarget.style.borderColor = 'var(--accent)'; e.currentTarget.style.color = 'var(--accent)' }}
               onMouseLeave={(e) => { e.currentTarget.style.borderColor = 'var(--border-strong)'; e.currentTarget.style.color = 'var(--text-2)' }}
             >
               <PlusOutlined /> 新建项目

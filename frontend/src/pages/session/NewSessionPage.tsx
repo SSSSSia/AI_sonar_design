@@ -202,7 +202,7 @@ export default function NewSessionPage() {
                 multiple
                 showUploadList={false}
                 beforeUpload={(file) => { addImage(file); return false }}
-                style={{ background: 'var(--card-deep, rgba(255,255,255,.02))' }}
+                style={{ background: 'var(--bg-deep)' }}
               >
                 <Button icon={<UploadOutlined />}>选择图片</Button>
                 <Typography.Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>

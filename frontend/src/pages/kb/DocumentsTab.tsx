@@ -129,7 +129,7 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
         <div>
           <div style={{ fontWeight: 500 }}>{v}</div>
           <div style={{ fontSize: 11, color: 'var(--text-3)', fontFamily: 'monospace' }}>{r.doc_id} · {r.format}</div>
-          {r.error && <div style={{ fontSize: 11, color: '#ef4444' }}>{r.error}</div>}
+          {r.error && <div style={{ fontSize: 11, color: 'var(--err)' }}>{r.error}</div>}
         </div>
       ),
     },
@@ -384,13 +384,13 @@ export function NewBaseWizard({ open, onClose, onCreated }: {
     >
       <div style={{ display: 'grid', gap: 12, paddingTop: 4 }}>
         <div>
-          <div style={{ fontSize: 12.5, marginBottom: 4 }}>名称 <span style={{ color: '#ef4444' }}>*</span></div>
+          <div style={{ fontSize: 12.5, marginBottom: 4 }}>名称 <span style={{ color: 'var(--err)' }}>*</span></div>
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
             maxLength={128}
             placeholder="如：拖曳阵总体设计资料"
-            style={{ width: '100%', border: '1px solid #d0d7de', borderRadius: 6, padding: '6px 10px', fontSize: 13 }}
+            style={{ width: '100%', border: '1px solid var(--border)', borderRadius: 6, padding: '6px 10px', fontSize: 13 }}
           />
         </div>
         <div>
@@ -400,7 +400,7 @@ export function NewBaseWizard({ open, onClose, onCreated }: {
             onChange={(e) => setDescription(e.target.value)}
             maxLength={512}
             placeholder="一句话说明该库收存什么（可空）"
-            style={{ width: '100%', border: '1px solid #d0d7de', borderRadius: 6, padding: '6px 10px', fontSize: 13 }}
+            style={{ width: '100%', border: '1px solid var(--border)', borderRadius: 6, padding: '6px 10px', fontSize: 13 }}
           />
         </div>
         <div>

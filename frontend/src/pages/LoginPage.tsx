@@ -83,7 +83,7 @@ export default function LoginPage() {
         </div>
         <BrandLine />
         <div style={{ position: 'relative', maxWidth: 430 }}>
-          <div style={{ fontSize: 19, fontWeight: 600, lineHeight: 1.5 }}>
+          <div style={{ fontSize: 26, fontWeight: 650, lineHeight: 1.4, letterSpacing: '-.01em', color: 'var(--text-1)' }}>
             把一页需求，变成可审阅、可溯源的声呐装备设计。
           </div>
           <div className="pipe-chips" style={{ marginTop: 18, rowGap: 6 }}>
@@ -97,7 +97,7 @@ export default function LoginPage() {
         </div>
       </div>
       <div className="login-main">
-        <Card style={{ width: 380, borderRadius: 10 }} styles={{ body: { padding: '28px 32px 22px' } }}>
+        <Card style={{ width: 380, borderRadius: 10, boxShadow: 'var(--shadow-card)' }} styles={{ body: { padding: '28px 32px 22px' } }}>
           <div className="login-compact">
             <BrandLine />
           </div>

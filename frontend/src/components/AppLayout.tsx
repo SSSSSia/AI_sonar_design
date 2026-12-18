@@ -53,29 +53,28 @@ function menuGroupsFor(roles: string[]) {
   return groups
 }
 
-/** 品牌标记：深海军底 + 声呐同心环（青色霓虹，ADR-011 装饰语言）。
- *  导出供项目卡片等处复用（2026-09-20 项目页视觉重塑；2026-10-10 深色化）。 */
+/** 品牌标记：浅色底 + 声呐同心环（青-蓝，ADR-021 装饰克制）。
+ *  导出供项目卡片等处复用（2026-09-20 项目页视觉重塑；2026-12-18 浅色化）。 */
 export function SonarMark({ size = 24 }: { size?: number }) {
   return (
     <span
       aria-hidden
       style={{
-        width: size, height: size, borderRadius: Math.max(5, size * 0.22), background: 'var(--panel, #0a1628)',
-        border: '1px solid rgba(6,182,212,.35)', boxShadow: '0 0 10px rgba(6,182,212,.28)',
+        width: size, height: size, borderRadius: Math.max(5, size * 0.22), background: 'var(--panel, #ffffff)',
+        border: '1px solid rgba(14,116,144,.40)',
         display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none',
       }}
     >
       <span
         style={{
           width: size * 0.6, height: size * 0.6, borderRadius: '50%',
-          border: '1.5px solid rgba(6,182,212,.75)',
+          border: '1.5px solid rgba(14,116,144,.75)',
           display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
         }}
       >
         <span
           style={{
-            width: size * 0.16, height: size * 0.16, borderRadius: '50%', background: '#22d3ee',
-            boxShadow: '0 0 6px rgba(34,211,238,.9)',
+            width: size * 0.16, height: size * 0.16, borderRadius: '50%', background: 'var(--accent, #0e7490)',
           }}
         />
       </span>
@@ -165,13 +164,13 @@ function NotificationBell() {
   const renderItem = (item: (typeof items)[number], inDrawer: boolean) => (
     <List.Item
       style={{
-        background: item.read ? undefined : 'rgba(6,182,212,.06)', padding: '8px 10px', borderRadius: 6,
+        background: item.read ? undefined : 'var(--accent-bg)', padding: '8px 10px', borderRadius: 6,
         cursor: item.sessionId ? 'pointer' : undefined,
       }}
       actions={[
         <Button
           key="del" type="text" size="small" aria-label="删除该通知"
-          icon={<DeleteOutlined style={{ color: '#ef4444' }} />}
+          icon={<DeleteOutlined style={{ color: 'var(--err)' }} />}
           onClick={(e) => {
             e.stopPropagation()
             remove(item.id)
@@ -193,8 +192,7 @@ function NotificationBell() {
             {!item.read && (
               <span aria-hidden style={{
                 width: 6, height: 6, borderRadius: 3, flex: 'none',
-                background: item.kind === 'alert' ? '#ef4444' : '#06b6d4',
-                boxShadow: item.kind === 'alert' ? '0 0 6px rgba(239,68,68,.8)' : '0 0 6px rgba(6,182,212,.8)',
+                background: item.kind === 'alert' ? 'var(--err)' : 'var(--accent)',
               }} />
             )}
             {item.title}
@@ -303,9 +301,9 @@ function LlmStatusPill() {
   const healthOk = !Array.isArray(data?.health) || data.health.length === 0
     ? true
     : data.health.some((h) => h?.ok !== false)
-  // 未配置（503/加载失败）→ 灰态；已配置 → 按最近健康态着色（装饰光晕仅状态点）
+  // 未配置（503/加载失败）→ 灰态；已配置 → 按最近健康态着色（状态点无光晕，ADR-021）
   const unavailable = query.isError || !data?.name
-  const dotColor = unavailable ? '#64748b' : healthOk ? '#10b981' : '#f59e0b'
+  const dotColor = unavailable ? 'var(--text-3)' : healthOk ? 'var(--ok)' : 'var(--warn)'
   const label = unavailable
     ? 'LLM 未配置'
     : `${data.name}${data.model ? ` · ${data.model}` : ''}${healthOk ? '' : ' · 近期异常'}`
@@ -329,15 +327,15 @@ function LlmStatusPill() {
         size={6}
         style={{
           height: 26, padding: '0 10px', borderRadius: 13, cursor: 'default',
-          border: '1px solid var(--border)', background: 'rgba(255,255,255,.03)', fontSize: 11.5,
+          border: '1px solid var(--border)', background: 'var(--bg-deep)', fontSize: 11.5,
           color: unavailable ? 'var(--text-3)' : 'var(--text-2)', whiteSpace: 'nowrap',
         }}
       >
-        <CloudServerOutlined style={{ color: unavailable ? 'var(--text-3)' : '#06b6d4' }} />
+        <CloudServerOutlined style={{ color: unavailable ? 'var(--text-3)' : 'var(--accent)' }} />
         <span
           aria-hidden
           className={unavailable ? undefined : 'status-pulse'}
-          style={{ width: 6, height: 6, borderRadius: 3, background: dotColor, flex: 'none', boxShadow: `0 0 6px ${dotColor}` }}
+          style={{ width: 6, height: 6, borderRadius: 3, background: dotColor, flex: 'none' }}
         />
         <span className="mono" style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}>{label}</span>
         {isAdmin && (
@@ -389,16 +387,16 @@ function SysStatusBox() {
     rows.push({ label: 'LLM 供应商', state: anyBad ? 'warn' : 'up', val: anyBad ? `${String(llm.data.name)} · 近期异常` : String(llm.data.name) })
   }
 
-  const color: Record<Row['state'], string> = { up: '#10b981', warn: '#f59e0b', down: '#ef4444', na: 'var(--text-3)' }
+  const color: Record<Row['state'], string> = { up: 'var(--ok)', warn: 'var(--warn)', down: 'var(--err)', na: 'var(--text-3)' }
   return (
-    <div style={{ margin: '4px 10px 8px', padding: '8px 12px', border: '1px solid var(--hairline)', borderRadius: 8, background: 'rgba(255,255,255,.02)' }}>
+    <div style={{ margin: '4px 10px 8px', padding: '8px 12px', border: '1px solid var(--hairline)', borderRadius: 8, background: 'var(--bg-deep)' }}>
       <div style={{ fontSize: 10.5, color: 'var(--text-3)', letterSpacing: '.5px', marginBottom: 5 }}>系统状态</div>
       {rows.map((r) => (
         <div key={r.label} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-2)', padding: '2px 0' }}>
           <span
             aria-hidden
             className={r.state === 'up' ? 'status-pulse' : undefined}
-            style={{ width: 6, height: 6, borderRadius: 3, flex: 'none', background: color[r.state], boxShadow: r.state === 'na' ? undefined : `0 0 6px ${color[r.state]}` }}
+            style={{ width: 6, height: 6, borderRadius: 3, flex: 'none', background: color[r.state] }}
           />
           {r.label}
           <span style={{ marginLeft: 'auto', color: 'var(--text-3)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 108 }}>{r.val}</span>
@@ -504,7 +502,7 @@ export default function AppLayout() {
       <Layout style={{ overflowY: 'auto' }}>
         <Header
           style={{
-            background: 'rgba(7, 15, 30, .9)', backdropFilter: 'blur(10px)', borderBottom: '1px solid var(--hairline)',
+            background: 'rgba(255, 255, 255, .92)', backdropFilter: 'blur(10px)', borderBottom: '1px solid var(--border)',
             padding: screens.md ? '0 24px' : '0 12px',
             display: 'flex', alignItems: 'center', gap: 12, lineHeight: '52px',
             position: 'sticky', top: 0, zIndex: 20,
@@ -540,7 +538,7 @@ export default function AppLayout() {
             <Space style={{ cursor: 'pointer' }}>
               <Avatar
                 size={26} icon={<UserOutlined />}
-                style={{ background: 'linear-gradient(135deg, #0ea5e9, #06b6d4)', color: '#04121f' }}
+                style={{ background: 'var(--grad-primary)', color: '#ffffff' }}
               />
               <span style={{ fontSize: 13 }}>{displayName || username}</span>
               <Space size={2}>

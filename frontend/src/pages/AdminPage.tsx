@@ -29,7 +29,7 @@ function useProbe() {
   }
 }
 
-const DOT: Record<string, string> = { up: '#10b981', down: '#ef4444', checking: '#64748b' }
+const DOT: Record<string, string> = { up: 'var(--ok)', down: 'var(--err)', checking: 'var(--text-3)' }
 const TXT: Record<string, string> = { up: '可达', down: '不可达', checking: '检测中…' }
 
 const ROLE_OPTIONS = ['admin', 'designer', 'reviewer', 'viewer'].map((r) => ({ value: r, label: r }))

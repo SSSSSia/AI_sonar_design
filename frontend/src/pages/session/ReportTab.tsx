@@ -417,14 +417,14 @@ function IssueExplorer({ issues }: { issues: Ir4Issue[] }) {
   const [picked, setPicked] = useState<Ir4Issue | null>(null)
   const order: Ir4Issue['severity'][] = ['error', 'warning', 'unverified', 'info']
   const counts = Object.fromEntries(order.map((s) => [s, issues.filter((i) => i.severity === s).length])) as Record<string, number>
-  const chipColor: Record<string, string> = { error: '#ef4444', warning: '#f59e0b', unverified: '#94a3b8', info: '#64748b' }
+  const chipColor: Record<string, string> = { error: 'var(--err)', warning: 'var(--warn)', unverified: 'var(--text-2)', info: 'var(--text-3)' }
   const filtered = filter ? issues.filter((i) => i.severity === filter) : issues
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
         <div
           onClick={() => setFilter(null)}
-          style={{ cursor: 'pointer', border: `1px solid ${filter === null ? 'rgba(6,182,212,.5)' : 'var(--border)'}`, background: filter === null ? 'var(--accent-bg)' : 'transparent', borderRadius: 8, padding: '8px 14px', minWidth: 96 }}
+          style={{ cursor: 'pointer', border: `1px solid ${filter === null ? 'rgba(14,116,144,.5)' : 'var(--border)'}`, background: filter === null ? 'var(--accent-bg)' : 'transparent', borderRadius: 8, padding: '8px 14px', minWidth: 96 }}
         >
           <div style={{ fontSize: 18, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>{issues.length}</div>
           <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>全部问题</div>
@@ -433,7 +433,7 @@ function IssueExplorer({ issues }: { issues: Ir4Issue[] }) {
           <div
             key={sev}
             onClick={() => setFilter(filter === sev ? null : sev)}
-            style={{ cursor: 'pointer', border: `1px solid ${filter === sev ? 'rgba(6,182,212,.5)' : 'var(--border)'}`, background: filter === sev ? 'var(--accent-bg)' : 'transparent', borderRadius: 8, padding: '8px 14px', minWidth: 96 }}
+            style={{ cursor: 'pointer', border: `1px solid ${filter === sev ? 'rgba(14,116,144,.5)' : 'var(--border)'}`, background: filter === sev ? 'var(--accent-bg)' : 'transparent', borderRadius: 8, padding: '8px 14px', minWidth: 96 }}
           >
             <div style={{ fontSize: 18, fontWeight: 700, color: counts[sev] > 0 ? chipColor[sev] : 'var(--text-3)', fontVariantNumeric: 'tabular-nums' }}>{counts[sev]}</div>
             <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>{SEVERITY_META[sev].label}{sev === 'error' ? ' · 任一即 fail' : ''}</div>
@@ -501,7 +501,7 @@ function IssueGroups({ issues, onPick }: { issues: Ir4Issue[]; onPick?: (i: Ir4I
               <div
                 key={i.constraint_id}
                 onClick={onPick ? () => onPick(i) : undefined}
-                style={{ cursor: onPick ? 'pointer' : undefined, border: '1px solid var(--border)', borderLeft: `3px solid ${g.sev === 'error' ? '#ef4444' : g.sev === 'warning' ? '#f59e0b' : g.sev === 'unverified' ? '#94a3b8' : '#475569'}`, borderRadius: 6, padding: '8px 12px' }}
+                style={{ cursor: onPick ? 'pointer' : undefined, border: '1px solid var(--border)', borderLeft: `3px solid ${g.sev === 'error' ? 'var(--err)' : g.sev === 'warning' ? 'var(--warn)' : g.sev === 'unverified' ? 'var(--text-3)' : 'var(--text-2)'}`, borderRadius: 6, padding: '8px 12px' }}
               >
                 <div style={{ fontSize: 12.5 }}>
                   <Tag color={SEVERITY_META[g.sev].color} style={{ marginInlineEnd: 6 }}>{checkLabel(i.constraint_id)}</Tag>

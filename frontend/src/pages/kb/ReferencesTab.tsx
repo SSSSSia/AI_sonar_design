@@ -330,7 +330,7 @@ export function ReferencesTab() {
         <div style={{ fontSize: 12.5, color: 'var(--text-2)', marginBottom: 6 }}>脚本正文</div>
         <pre style={{
           maxHeight: 480, overflow: 'auto', fontSize: 12, lineHeight: 1.5,
-          background: 'var(--bg-2, #f6f7f9)', padding: 12, borderRadius: 6, margin: 0,
+          background: 'var(--bg-deep)', border: '1px solid var(--border)', padding: 12, borderRadius: 6, margin: 0,
         }}>{viewContent?.content ?? '加载中…'}</pre>
       </Modal>
       <Modal
@@ -349,7 +349,7 @@ export function ReferencesTab() {
             setImageResult(null)
             return false
           }}
-          style={{ background: 'var(--card-deep, rgba(255,255,255,.02))' }}
+          style={{ background: 'var(--bg-deep)' }}
         >
           {imagePreview ? (
             <Image src={imagePreview} alt="查询图预览" height={140} style={{ objectFit: 'contain' }} preview={false} />
@@ -369,7 +369,7 @@ export function ReferencesTab() {
             ) : imageResult.matches.map((m) => (
               <div key={m.ref_id} style={{
                 border: '1px solid var(--border)', borderRadius: 8, padding: '10px 12px',
-                background: 'var(--card-deep, rgba(255,255,255,.02))',
+                background: 'var(--bg-deep)',
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className="mono" style={{ fontSize: 11, color: 'var(--accent)', background: 'var(--accent-bg)', borderRadius: 4, padding: '1px 6px' }}>

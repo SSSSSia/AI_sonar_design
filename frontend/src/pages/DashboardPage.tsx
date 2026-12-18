@@ -54,25 +54,19 @@ function StatusTag({ row }: { row: Row }) {
   )
 }
 
-/** 统计卡（ADR-011）：渐变卡底 + 右上角彩色模糊光斑（装饰限定于统计卡，语义色由数值区表达） */
-function StatCard({ title, value, suffix, orb, valueStyle }: {
+/** 统计卡（ADR-021）：白卡扁平 + 细投影；标签/数值/单位按阅读尺寸成组（taste ledger-room）。 */
+function StatCard({ title, value, suffix, valueStyle }: {
   title: string
   value: string | number
   suffix?: React.ReactNode
-  /** 光斑色（装饰）；仅取语义/交互色，不做随机色 */
-  orb: string
   valueStyle?: React.CSSProperties
 }) {
   return (
-    <Card styles={{ body: { padding: '14px 16px', position: 'relative', overflow: 'hidden' } }} style={{ background: 'var(--card-grad)', borderColor: 'var(--border)' }}>
-      <span
-        aria-hidden
-        style={{
-          position: 'absolute', top: -18, right: -18, width: 76, height: 76, borderRadius: '50%',
-          background: orb, opacity: .13, filter: 'blur(22px)', pointerEvents: 'none',
-        }}
+    <Card styles={{ body: { padding: '14px 16px' } }} style={{ background: 'var(--card)', borderColor: 'var(--border)', boxShadow: 'var(--shadow-card)' }}>
+      <Statistic
+        title={<span style={{ fontSize: 12, color: 'var(--text-2)' }}>{title}</span>}
+        value={value} suffix={suffix} valueStyle={valueStyle}
       />
-      <Statistic title={title} value={value} suffix={suffix} valueStyle={valueStyle} />
     </Card>
   )
 }
@@ -296,7 +290,7 @@ export default function DashboardPage() {
       {
         name: '会话更新', type: 'line', smooth: true, symbolSize: 6,
         data: trend.map((d) => d.updates), itemStyle: { color: CHART_COLORS.accent },
-        areaStyle: { color: 'rgba(6, 182, 212, .12)' },
+        areaStyle: { color: 'rgba(14, 116, 144, .10)' },
       },
       {
         name: '其中完成', type: 'line', smooth: true, symbolSize: 6,
@@ -336,7 +330,7 @@ export default function DashboardPage() {
       center: ['50%', '45%'],
       label: { color: CHART_COLORS.text2, formatter: '{b} {c}' },
       labelLine: { lineStyle: { color: CHART_COLORS.split } },
-      itemStyle: { borderColor: '#0f2035', borderWidth: 2 },
+      itemStyle: { borderColor: '#ffffff', borderWidth: 2 },
       data: statusDist,
     }],
   }
@@ -417,7 +411,7 @@ export default function DashboardPage() {
                 okButtonProps={{ danger: true }}
                 onConfirm={() => removeSession(r)}
               >
-                <a style={{ color: '#ef4444' }}>删除</a>
+                <a style={{ color: 'var(--err)' }}>删除</a>
               </Popconfirm>
             )}
           </span>
@@ -447,18 +441,18 @@ export default function DashboardPage() {
         <Button icon={<ReloadOutlined />} onClick={() => setRefreshKey((k) => k + 1)}>刷新</Button>
       </div>
 
-      {/* 欢迎横幅（ADR-011：网格纹理装饰仅限横幅；快捷入口为真实路由） */}
+      {/* 欢迎横幅（ADR-021：极淡网格纹理仅限横幅；快捷入口为真实路由） */}
       <div
         className="grid-texture"
         style={{
           position: 'relative', overflow: 'hidden', borderRadius: 10, border: '1px solid var(--border)',
-          background: 'linear-gradient(135deg, #0f2035 0%, #0a1628 65%)',
+          background: 'var(--panel)',
           padding: screens.md ? '20px 24px' : '16px',
           marginBottom: 16, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap',
         }}
       >
         <div style={{ flex: 1, minWidth: 240 }}>
-          <div style={{ fontSize: 18, fontWeight: 600 }}>
+          <div style={{ fontSize: 19, fontWeight: 650, letterSpacing: '-.01em' }}>
             欢迎回来，{displayName || username}
           </div>
           <div style={{ color: 'var(--text-2)', fontSize: 12.5, marginTop: 4 }}>
@@ -477,15 +471,15 @@ export default function DashboardPage() {
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: screens.md ? 'repeat(5, 1fr)' : '1fr', gap: 16, marginBottom: 16 }}>
-        <StatCard title="设计会话" value={stats.total} orb={CHART_COLORS.accent} />
-        <StatCard title="进行中" value={stats.running} orb={CHART_COLORS.accent2} />
+        <StatCard title="设计会话" value={stats.total} />
+        <StatCard title="进行中" value={stats.running} />
         <StatCard
-          title="待审阅" value={stats.paused} orb={CHART_COLORS.warn}
-          valueStyle={stats.paused > 0 ? { color: '#f59e0b' } : undefined}
+          title="待审阅" value={stats.paused}
+          valueStyle={stats.paused > 0 ? { color: 'var(--warn)' } : undefined}
         />
-        <StatCard title="已完成" value={stats.completed} orb={CHART_COLORS.ok} />
+        <StatCard title="已完成" value={stats.completed} />
         <StatCard
-          title="知识文档" value={kbQuery.data?.documents ?? '—'} orb={CHART_COLORS.info}
+          title="知识文档" value={kbQuery.data?.documents ?? '—'}
           suffix={kbQuery.data?.documents != null ? <span style={{ fontSize: 12, color: 'var(--text-3)' }}>· {kbQuery.data.chunks ?? '—'} 块</span> : undefined}
         />
       </div>
@@ -536,7 +530,7 @@ export default function DashboardPage() {
         ) : screens.md ? (
           <>
             {isAdmin && selectedKeys.length > 0 && (
-              <div className="row" style={{ padding: '8px 4px', background: 'rgba(6,182,212,.06)', borderRadius: 6, margin: '8px 0' }}>
+              <div className="row" style={{ padding: '8px 4px', background: 'var(--accent-bg)', borderRadius: 6, margin: '8px 0' }}>
                 <Typography.Text style={{ fontSize: 12.5 }}>已选 <b>{selectedKeys.length}</b> 项会话</Typography.Text>
                 <span style={{ flex: 1 }} />
                 <Button size="small" onClick={() => setSelectedKeys([])}>取消选择</Button>

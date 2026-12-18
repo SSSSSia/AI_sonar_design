@@ -33,7 +33,7 @@ function HitCard({ hit }: { hit: KbSearchHit }) {
     <div
       style={{
         border: '1px solid var(--border)', borderRadius: 8, padding: '12px 14px',
-        background: 'var(--card-deep, rgba(255,255,255,.02))',
+        background: 'var(--bg-deep)',
         ...(graphEntity ? { borderLeft: '3px solid rgba(114,46,209,.65)' } : {}),
       }}
     >
@@ -47,7 +47,7 @@ function HitCard({ hit }: { hit: KbSearchHit }) {
         )}
         {graphEntity && <Tag color="purple" style={{ fontSize: 11 }}>图谱实体</Tag>}
         {pathsText && (
-          <span className="mono" style={{ fontSize: 11, color: '#d4b106', background: 'rgba(212,177,6,.12)', borderRadius: 4, padding: '1px 6px' }}>
+          <span className="mono" style={{ fontSize: 11, color: '#b45309', background: 'rgba(180,83,9,.09)', borderRadius: 4, padding: '1px 6px' }}>
             {pathsText}
           </span>
         )}
@@ -57,7 +57,7 @@ function HitCard({ hit }: { hit: KbSearchHit }) {
       <div
         style={{
           marginTop: 8, fontSize: 12.5, color: 'var(--text-2)', lineHeight: 1.9,
-          borderLeft: '2px solid rgba(6,182,212,.35)', paddingLeft: 10,
+          borderLeft: '2px solid rgba(14,116,144,.35)', paddingLeft: 10,
           whiteSpace: 'pre-wrap', maxHeight: 180, overflow: 'auto',
         }}
       >
