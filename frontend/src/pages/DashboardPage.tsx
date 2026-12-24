@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate, useSearchParams } from 'react-router-dom'
-import { App, Badge, Button, Card, Empty, Grid, List, Popconfirm, Progress, Select, Space, Statistic, Table, Tabs, Tag, Tooltip, Typography } from 'antd'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { Alert, App, Badge, Button, Card, Empty, Grid, List, Popconfirm, Progress, Select, Space, Statistic, Table, Tabs, Tag, Tooltip, Typography } from 'antd'
 import type { TableProps } from 'antd'
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
@@ -55,19 +55,22 @@ function StatusTag({ row }: { row: Row }) {
 }
 
 /** 统计卡（ADR-021）：白卡扁平 + 细投影；标签/数值/单位按阅读尺寸成组（taste ledger-room）。 */
-function StatCard({ title, value, suffix, valueStyle }: {
+function StatCard({ title, value, suffix, valueStyle, to }: {
+  to: string
   title: string
   value: string | number
   suffix?: React.ReactNode
   valueStyle?: React.CSSProperties
 }) {
   return (
-    <Card styles={{ body: { padding: '14px 16px' } }} style={{ background: 'var(--card)', borderColor: 'var(--border)', boxShadow: 'var(--shadow-card)' }}>
-      <Statistic
-        title={<span style={{ fontSize: 12, color: 'var(--text-2)' }}>{title}</span>}
-        value={value} suffix={suffix} valueStyle={valueStyle}
-      />
-    </Card>
+    <Link to={to}>
+      <Card hoverable styles={{ body: { padding: '14px 16px' } }} style={{ background: 'var(--card)', borderColor: 'var(--border)', boxShadow: 'var(--shadow-card)' }}>
+        <Statistic
+          title={<span style={{ fontSize: 12, color: 'var(--text-2)' }}>{title}</span>}
+          value={value} suffix={suffix} valueStyle={valueStyle}
+        />
+      </Card>
+    </Link>
   )
 }
 
@@ -78,7 +81,7 @@ const LOG_LEVEL_COLOR: Record<string, string> = {
   ok: 'green', info: 'default', warn: 'orange', error: 'red',
 }
 
-function AgentLogPanel() {
+function AgentLogPanel({ from }: { from: string }) {
   const navigate = useNavigate()
   const q = useQuery({
     queryKey: ['dash-agent-logs'],
@@ -92,7 +95,7 @@ function AgentLogPanel() {
       title="Agent 执行日志"
       extra={
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          跨会话最近执行 · 30s 刷新 · 点击直达会话
+          跨会话最近执行 · 30s 刷新 · 点击查看运行记录
         </Typography.Text>
       }
       styles={{ body: { padding: '4px 0' } }}
@@ -100,7 +103,7 @@ function AgentLogPanel() {
     >
       {q.isError ? (
         <Typography.Text type="secondary" style={{ display: 'block', padding: 16, fontSize: 12 }}>
-          日志服务暂不可达（跨会话日志为 admin 遥测能力，故障不仪表盘其余部分）
+          日志服务暂不可达（跨会话日志为 admin 遥测能力，故障不影响其他功能）
         </Typography.Text>
       ) : rows.length === 0 ? (
         <Typography.Text type="secondary" style={{ display: 'block', padding: 16, fontSize: 12 }}>
@@ -110,7 +113,7 @@ function AgentLogPanel() {
         rows.map((r) => (
           <div
             key={r.id}
-            onClick={() => navigate(`/sessions/${r.session_id}`)}
+            onClick={() => navigate(`/sessions/${encodeURIComponent(r.session_id)}/logs`, { state: { from } })}
             style={{
               display: 'flex', alignItems: 'baseline', gap: 8, padding: '7px 16px',
               borderBottom: '1px solid var(--hairline)', cursor: 'pointer', fontSize: 12.5,
@@ -132,7 +135,7 @@ function AgentLogPanel() {
   )
 }
 
-export default function DashboardPage() {
+export default function DashboardPage({ listOnly = false }: { listOnly?: boolean }) {
   const navigate = useNavigate()
   const screens = useBreakpoint()
   const { message } = App.useApp()
@@ -141,22 +144,32 @@ export default function DashboardPage() {
   const displayName = useAuthStore((s) => s.displayName)
   const username = useAuthStore((s) => s.username)
   const [refreshKey, setRefreshKey] = useState(0)
-  const [statusFilter, setStatusFilter] = useState('all')
+  const canCreate = useAuthStore(s => s.roles.some(r => r === 'designer' || r === 'admin'))
   const [selectedKeys, setSelectedKeys] = useState<React.Key[]>([])
   const [batching, setBatching] = useState(false)
   const [searchParams, setSearchParams] = useSearchParams()
-  const [projectFilter, setProjectFilter] = useState(searchParams.get('project') ?? 'all')
-
-  // ?project= 双向同步：承接项目管理页「查看会话」跳转；本页切换时回写地址栏（可分享/刷新保持）
-  useEffect(() => {
-    const p = searchParams.get('project') ?? 'all'
-    if (p !== projectFilter) setProjectFilter(p)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams])
-  function changeProject(v: string) {
-    setProjectFilter(v)
-    setSelectedKeys([])
-    setSearchParams(v === 'all' ? {} : { project: v }, { replace: true })
+  const projectFilter = searchParams.get('project') || 'all'
+  const location = useLocation()
+  const from = location.pathname + location.search
+  const projectQuery = projectFilter === 'all' ? '' : '?project=' + encodeURIComponent(projectFilter)
+  const listPath = '/sessions' + projectQuery
+  const statusPath = (status: string) => listPath + (projectQuery ? '&' : '?') + 'status=' + status
+  const newSession = () => navigate('/sessions/new' + projectQuery, { state: { from } })
+  const statusFilter = listOnly ? searchParams.get('status') || 'all' : 'all'
+  const page = Number(searchParams.get('page')) || 1
+  useEffect(() => { setSelectedKeys([]) }, [projectFilter, statusFilter, listOnly])
+  function filter(key: string, value: string) {
+    const next = new URLSearchParams(searchParams)
+    if (key !== 'page') next.delete('page')
+    if (value === 'all' || (key === 'page' && value === '1')) next.delete(key)
+    else next.set(key, value)
+    setSearchParams(next)
+  }
+  const changeProject = (v: string) => filter('project', v)
+  const setStatusFilter = (v: string) => filter('status', v)
+  function openSession(r: Row) {
+    const section = r.displayStatus === 'paused' ? 'review' : r.displayStatus === 'failed' ? 'logs' : r.displayStatus === 'completed' ? 'report' : 'overview'
+    navigate('/sessions/' + r.id + '/' + section, { state: { from } })
   }
 
   const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: () => listProjects({ page: 1, size: 100 }) })
@@ -219,14 +232,7 @@ export default function DashboardPage() {
   const wsStatus = useWsStatusStore((s) => s.bySession)
 
   // 知识文档现状（审查 P2-1：mockup 02 第 4/5 卡）；py-engine 不可达时如实 '—'
-  const kbQuery = useQuery({ queryKey: ['kb-status-dash'], queryFn: getKbStatus, retry: false, refetchInterval: 60_000 })
-
-  const stats = useMemo(() => {
-    const running = sessions.filter((s) => s.pipelineStatus === 'running').length
-    const paused = sessions.filter((s) => s.pipelineStatus === 'paused').length
-    const completed = sessions.filter((s) => s.pipelineStatus === 'completed').length
-    return { total: sessionsQuery.data?.total ?? sessions.length, running, paused, completed }
-  }, [sessions, sessionsQuery.data?.total])
+  const kbQuery = useQuery({ queryKey: ['kb-status'], queryFn: getKbStatus, retry: 1, refetchInterval: 60_000 })
 
   const wsSummary = useMemo(() => {
     const states = activeSids.map((sid) => wsStatus[sid]?.status).filter(Boolean)
@@ -250,8 +256,15 @@ export default function DashboardPage() {
     return { ...s, displayStatus: s.pipelineStatus }
   }), [sessions, liveProgress])
 
+  const stats = {
+    total: sessionsQuery.data?.total ?? rows.length,
+    running: rows.filter(r => r.displayStatus === 'running').length,
+    paused: rows.filter(r => r.displayStatus === 'paused').length,
+    completed: rows.filter(r => r.displayStatus === 'completed').length,
+  }
   // 状态筛选（审查 P1-3）：全部/进行中/待审阅/已完成/失败
   const filtered: Row[] = statusFilter === 'all' ? rows : rows.filter((r) => r.displayStatus === statusFilter)
+  const visibleRows = listOnly ? filtered : [...rows].sort((a, b) => dayjs(b.updatedAt).valueOf() - dayjs(a.updatedAt).valueOf()).slice(0, 5)
   // 运行中但长时间无进展：如实标注，不臆断失败（审查 P1-3）
   const staleHour = 1
   const isStale = (r: Row) => r.displayStatus === 'running' && !r.live && dayjs().diff(dayjs(r.updatedAt), 'hour') >= staleHour
@@ -340,7 +353,7 @@ export default function DashboardPage() {
       title: '会话',
       key: 'title',
       render: (_, r) => (
-        <a onClick={() => navigate(`/sessions/${r.id}`)} style={{ fontWeight: 500 }}>{r.title}</a>
+        <a onClick={(e) => { e.stopPropagation(); openSession(r) }} style={{ fontWeight: 500 }}>{r.title}</a>
       ),
     },
     {
@@ -400,7 +413,7 @@ export default function DashboardPage() {
         const force = r.displayStatus === 'running' || r.displayStatus === 'paused'
         return (
           <span onClick={(e) => e.stopPropagation()}>
-            <a onClick={() => navigate(`/sessions/${r.id}`)} style={{ marginRight: 10 }}>{label}</a>
+            <a onClick={() => openSession(r)} style={{ marginRight: 10 }}>{label}</a>
             {isAdmin && (
               <Popconfirm
                 title={force ? `强制删除「${r.title}」？` : `删除「${r.title}」？`}
@@ -423,7 +436,9 @@ export default function DashboardPage() {
   return (
     <div style={{ maxWidth: 1320, margin: '0 auto' }}>
       <div className="row" style={{ marginBottom: 16, flexWrap: 'wrap' }}>
-        <div className="page-head">仪表盘</div>
+        <div className="page-head">{listOnly ? statusFilter === 'paused' ? '待审阅' : '设计会话' : '工作概览'}</div>
+        {listOnly && canCreate && <Button type="primary" icon={<PlusOutlined />} onClick={newSession}>新建设计</Button>}
+        {listOnly && projectFilter !== 'all' && <Link to="/projects">项目管理</Link>}
         <span style={{ flex: 1 }} />
         {wsSummary && (
           <Tag color={wsSummary.tone === 'default' ? undefined : wsSummary.tone}>{wsSummary.text}</Tag>
@@ -441,7 +456,7 @@ export default function DashboardPage() {
         <Button icon={<ReloadOutlined />} onClick={() => setRefreshKey((k) => k + 1)}>刷新</Button>
       </div>
 
-      {/* 欢迎横幅（ADR-021：极淡网格纹理仅限横幅；快捷入口为真实路由） */}
+      {!listOnly && <>
       <div
         className="grid-texture"
         style={{
@@ -461,73 +476,63 @@ export default function DashboardPage() {
         </div>
         <Space wrap>
           <Button onClick={() => navigate('/projects')}>管理项目</Button>
-          <Button
+          {canCreate && <Button
             type="primary" icon={<PlusOutlined />}
-            onClick={() => navigate(projectFilter !== 'all' ? `/sessions/new?project=${projectFilter}` : '/sessions/new')}
+            onClick={newSession}
           >
             新建设计会话
-          </Button>
+          </Button>}
         </Space>
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: screens.md ? 'repeat(5, 1fr)' : '1fr', gap: 16, marginBottom: 16 }}>
-        <StatCard title="设计会话" value={stats.total} />
-        <StatCard title="进行中" value={stats.running} />
+        <StatCard to={listPath} title="设计会话" value={stats.total} />
+        <StatCard to={statusPath('running')} title="进行中" value={stats.running} />
         <StatCard
-          title="待审阅" value={stats.paused}
+          to={statusPath('paused')} title="待审阅" value={stats.paused}
           valueStyle={stats.paused > 0 ? { color: 'var(--warn)' } : undefined}
         />
-        <StatCard title="已完成" value={stats.completed} />
+        <StatCard to={statusPath('completed')} title="已完成" value={stats.completed} />
         <StatCard
-          title="知识文档" value={kbQuery.data?.documents ?? '—'}
+          to="/kb?tab=bases" title="知识文档" value={kbQuery.data?.documents ?? '—'}
           suffix={kbQuery.data?.documents != null ? <span style={{ fontSize: 12, color: 'var(--text-3)' }}>· {kbQuery.data.chunks ?? '—'} 块</span> : undefined}
         />
       </div>
 
-      {/* 活动趋势 + 状态分布（会话为空时如实给空态，不画空图） */}
-      {sessions.length === 0 ? null : (
-        <div style={{ display: 'grid', gridTemplateColumns: screens.md ? '2fr 1fr' : '1fr', gap: 16, marginBottom: 16 }}>
-          <Card title="近 7 天会话活动" styles={{ body: { paddingTop: 8 } }}>
-            <EChart option={trendOption} height={230} />
-          </Card>
-          <Card title="会话状态分布" styles={{ body: { paddingTop: 8 } }}>
-            <EChart option={distOption} height={230} />
-          </Card>
-        </div>
-      )}
-
-      {isAdmin && <AgentLogPanel />}
+      </>}
 
       <Card
-        title="设计会话"
-        extra={<Typography.Text type="secondary" style={{ fontSize: 12 }}>状态经 WebSocket 实时推送</Typography.Text>}
+        title={listOnly ? '设计会话' : '近期会话'}
+        extra={listOnly
+          ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>状态经 WebSocket 实时推送</Typography.Text>
+          : <Link to={listPath}>查看全部会话 →</Link>}
         styles={{ body: { padding: screens.md ? undefined : 0 } }}
       >
-        <Tabs
+        {listOnly && <Tabs
           size="small"
           activeKey={statusFilter}
-          onChange={(k) => { setStatusFilter(k); setSelectedKeys([]) }}
+          onChange={setStatusFilter}
           style={{ marginBottom: 0 }}
           items={[
             // U3.13：「全部」用服务端总数（本页行数恒为分页 size，删除后后页补位会造成“总数没变”错觉）；
             // 其余状态计数为当前页口径（服务端无按状态聚合计数），悬停提示如实说明
             { key: 'all', label: <Tooltip title="服务端会话总数；其余状态计数为当前页口径">全部（{stats.total}）</Tooltip> },
-            { key: 'running', label: `进行中（${rows.filter((r) => r.displayStatus === 'running').length}）` },
-            { key: 'paused', label: `待审阅（${rows.filter((r) => r.displayStatus === 'paused').length}）` },
-            { key: 'completed', label: `已完成（${rows.filter((r) => r.displayStatus === 'completed').length}）` },
+            { key: 'running', label: `进行中（${stats.running}）` },
+            { key: 'paused', label: `待审阅（${stats.paused}）` },
+            { key: 'completed', label: `已完成（${stats.completed}）` },
             { key: 'failed', label: `失败（${rows.filter((r) => r.displayStatus === 'failed').length}）` },
           ]}
-        />
-        {filtered.length === 0 && !sessionsQuery.isLoading ? (
+        />}
+        {sessionsQuery.isError && !sessionsQuery.data ? (
+          <Alert type="warning" showIcon message="会话列表加载失败" description={errText(sessionsQuery.error)}
+            action={<Button size="small" onClick={() => void sessionsQuery.refetch()}>重试</Button>} />
+        ) : filtered.length === 0 && !sessionsQuery.isLoading ? (
           <Empty
-            description={statusFilter === 'all'
-              ? projectFilter === 'all'
-                ? '暂无会话——点右上角「新建会话」开始'
-                : '该项目下暂无会话——可点右上角「新建会话」'
-              : '该状态下暂无会话'}
+            description={statusFilter !== 'all' ? '该状态下暂无会话'
+              : canCreate ? <Button type="link" onClick={newSession}>新建首个设计会话</Button> : '暂无可查看的会话'}
             style={{ padding: 32 }}
           />
-        ) : screens.md ? (
+        ) : listOnly && screens.md ? (
           <>
             {isAdmin && selectedKeys.length > 0 && (
               <div className="row" style={{ padding: '8px 4px', background: 'var(--accent-bg)', borderRadius: 6, margin: '8px 0' }}>
@@ -560,13 +565,17 @@ export default function DashboardPage() {
               dataSource={filtered}
               columns={columns}
               rowSelection={isAdmin ? { selectedRowKeys: selectedKeys, onChange: setSelectedKeys } : undefined}
-              pagination={{ pageSize: 10, hideOnSinglePage: true, showSizeChanger: false }}
+              pagination={{
+                pageSize: 10, hideOnSinglePage: true, showSizeChanger: false,
+                current: Math.max(1, Math.min(Math.floor(page), Math.ceil(filtered.length / 10))),
+                onChange: pg => filter('page', String(pg)),
+              }}
               loading={sessionsQuery.isLoading}
               onRow={(r) => ({
                 onClick: (e) => {
                   // 复选框/弹层内点击不触发行导航
                   if ((e.target as HTMLElement).closest('.ant-table-selection-column, .ant-checkbox-wrapper, .ant-popover, .ant-btn')) return
-                  navigate(`/sessions/${r.id}`)
+                  openSession(r)
                 },
                 style: { cursor: 'pointer' },
               })}
@@ -575,18 +584,18 @@ export default function DashboardPage() {
         ) : (
           <List
             loading={sessionsQuery.isLoading}
-            dataSource={filtered}
+            dataSource={visibleRows}
             renderItem={(r) => (
               <List.Item
                 style={{ cursor: 'pointer' }}
-                onClick={() => navigate(`/sessions/${r.id}`)}
+                onClick={() => openSession(r)}
                 actions={[<StatusTag key="st" row={r} />]}
               >
                 <List.Item.Meta
                   title={r.title}
                   description={
                     <span style={{ fontSize: 12 }}>
-                      {r.projectName ? `${r.projectName} · ` : ''}{stageLabel(r.currentStage)}
+                      {r.projectName ? `${r.projectName} · ` : ''}{stageLabel(r.live?.stage ?? r.currentStage)}
                       {r.live ? ` · ${Math.round(r.live.progress)}%` : ''} · {dayjs(r.updatedAt).fromNow()}
                     </span>
                   }
@@ -595,6 +604,22 @@ export default function DashboardPage() {
             )}
           />
         )}
-      </Card>    </div>
+      </Card>
+      {!listOnly && <div style={{ marginTop: 16 }}>
+      {/* 活动趋势 + 状态分布（会话为空时如实给空态，不画空图） */}
+      {sessions.length === 0 ? null : (
+        <div style={{ display: 'grid', gridTemplateColumns: screens.md ? '2fr 1fr' : '1fr', gap: 16, marginBottom: 16 }}>
+          <Card title="近 7 天会话活动" styles={{ body: { paddingTop: 8 } }}>
+            <EChart option={trendOption} height={230} />
+          </Card>
+          <Card title="会话状态分布" styles={{ body: { paddingTop: 8 } }}>
+            <EChart option={distOption} height={230} />
+          </Card>
+        </div>
+      )}
+
+      {isAdmin && <AgentLogPanel from={from} />}
+      </div>}
+    </div>
   )
 }

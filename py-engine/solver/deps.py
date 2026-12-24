@@ -16,15 +16,18 @@ from __future__ import annotations
 from typing import Any
 
 from solver import units
-from solver.formulas import REGISTRY, SYMBOL_ALIASES
+from solver.parameter_policy import READY, state
+from solver.formulas import REGISTRY, parameter_key
 from solver.recompute import resolve_formula_key
 
 MAX_CASCADE_DEPTH = 10  # 环保护（正常依赖图无环；脏数据兜底）
 
 
 def resolve_param_symbol(param: dict[str, Any]) -> str | None:
-    """参数名 → 公式符号（SYMBOL_ALIASES 精确匹配；无命中返回 None）。"""
-    return SYMBOL_ALIASES.get(str(param.get("name") or ""))
+    """参数名 → 公式符号（按登记别名匹配；无命中返回 None）。"""
+    name = str(param.get("name") or "")
+    symbol = parameter_key(name)
+    return symbol if any(symbol in spec.symbols for spec in REGISTRY.values()) else None
 
 
 def snapshot_inputs(params: list[dict[str, Any]], formula_param: dict[str, Any],
@@ -39,7 +42,7 @@ def snapshot_inputs(params: list[dict[str, Any]], formula_param: dict[str, Any],
         if p is formula_param:
             continue
         sym = resolve_param_symbol(p)
-        if sym and sym not in by_symbol:
+        if sym and (sym not in by_symbol or p.get("source_ref") == "IR1.objectives"):
             by_symbol[sym] = p  # 首个匹配（与 A2 available_inputs 先到先得同序）
     inputs: dict[str, float] = {}
     for s in spec.symbols:
@@ -48,10 +51,9 @@ def snapshot_inputs(params: list[dict[str, Any]], formula_param: dict[str, Any],
             if s not in (spec.defaults or {}):
                 return None  # 必需符号无快照来源
             continue
-        try:
-            inputs[s] = units.to_symbol_unit(up.get("value"), spec.symbol_unit(s))
-        except units.UnresolvableQuantity:
-            return None
+        if state(up) not in READY:
+            raise units.UnresolvableQuantity(f"{s} 尚待设计人员确认")
+        inputs[s] = units.parameter_value(up, spec.symbol_unit(s))
     return inputs
 
 

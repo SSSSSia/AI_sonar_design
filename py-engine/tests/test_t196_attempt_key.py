@@ -40,8 +40,8 @@ class TestCacheKeyAttempt:
         k2 = cache.codegen_cache_key(IR2, "p", "1.0:aaa", "3", "2", attempt=2)
         assert k1 != k0 and k2 != k0 and k1 != k2  # 每次重派换键（必 miss）
 
-    def test_attempt_not_in_other_layers(self):
-        """attempt 只作用于 codegen 层（键前缀仍 cache:codegen:）。"""
+    def test_attempt_preserves_codegen_key_prefix(self):
+        """外层前缀不变。跨层采样隔离见 test_cad_resampling。"""
         k = cache.codegen_cache_key(IR2, attempt=7)
         assert k.startswith("cache:codegen:")
 
@@ -63,6 +63,7 @@ class TestAgentPassthrough:
                             lambda code, time_limit_s=300: {
                                 "ok": True, "error": "", "auto_exported": True,
                                 "step_files": ["/tmp/fake.step"], "workdir": Path("/tmp")})
+        monkeypatch.setattr("agents.a3_cad.agent.inspect_step", lambda *a, **kw: {"ok": True})
         monkeypatch.setattr("agents.a3_cad.agent._upload_artifacts",
                             lambda sid, step, script: (dict(STEP_REF), dict(SCRIPT_REF)))
 
@@ -95,6 +96,7 @@ class TestAgentPassthrough:
                             lambda code, time_limit_s=300: {
                                 "ok": True, "error": "", "auto_exported": True,
                                 "step_files": ["/tmp/fake.step"], "workdir": Path("/tmp")})
+        monkeypatch.setattr("agents.a3_cad.agent.inspect_step", lambda *a, **kw: {"ok": True})
         monkeypatch.setattr("agents.a3_cad.agent._upload_artifacts",
                             lambda sid, step, script: (dict(STEP_REF), dict(SCRIPT_REF)))
 

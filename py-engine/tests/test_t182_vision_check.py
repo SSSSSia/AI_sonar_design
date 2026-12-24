@@ -231,6 +231,7 @@ def _patch_agent_chain(monkeypatch, vision_calls):
                         lambda script, domain=None: (script, True, [], []))
     monkeypatch.setattr("cad_engine.sandbox.run_in_subprocess",
                         lambda code, time_limit_s=300: {"ok": True, "step_files": ["/tmp/fake.step"]})
+    monkeypatch.setattr("agents.a3_cad.agent.inspect_step", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr("agents.a3_cad.agent._upload_artifacts",
                         lambda sid, step, script: (dict(STEP_REF), dict(SCRIPT_REF)))
     monkeypatch.setattr("storage.cache.codegen_cache_key", lambda *a, **k: "k")

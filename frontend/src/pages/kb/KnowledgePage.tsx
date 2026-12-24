@@ -1,3 +1,5 @@
+import { Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
+import { useAuthStore } from '../../stores/authStore'
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { App, Button, Card, Input, Modal, Popconfirm, Space, Tabs, Tag, Tooltip, Typography } from 'antd'
@@ -14,7 +16,7 @@ import MetadataTab from './MetadataTab'
 
 /**
  * 知识库管理（PHASE-006 多库重构）：左侧库列表（含「文档池」）+ 右侧库内管线。
- * 全局资产（三库/供应商/图谱）保持顶部二级 Tab。宪法 §7.3：用户明确免 mockup 直接实现。
+ * 顶层页面统一由侧栏切换，知识库内部保留文档与抽取确认。
  */
 
 function BaseListPane({ bases, activeKey, onPick, loading, onCreate }: {
@@ -24,12 +26,13 @@ function BaseListPane({ bases, activeKey, onPick, loading, onCreate }: {
   loading: boolean
   onCreate: () => void
 }) {
+  const admin = useAuthStore(s => s.roles.includes('admin'))
   return (
     <Card
       title="知识库"
       size="small"
       styles={{ body: { padding: 4 } }}
-      extra={
+      extra={admin &&
         <Button type="link" size="small" icon={<PlusOutlined />} style={{ padding: 0 }} onClick={onCreate}>
           新建
         </Button>
@@ -72,7 +75,10 @@ function BaseListPane({ bases, activeKey, onPick, loading, onCreate }: {
   )
 }
 
-function BaseDetail({ base, onEdit }: { base: KbBase | null; onEdit: (b: KbBase) => void }) {
+function BaseDetail({ base, onEdit, onDelete }: { onDelete: (id: string) => void; base: KbBase | null; onEdit: (b: KbBase) => void }) {
+  const admin = useAuthStore(s => s.roles.includes('admin'))
+  const navigate = useNavigate()
+  const location = useLocation()
   if (!base) {
     return (
       <Card size="small">
@@ -92,8 +98,9 @@ function BaseDetail({ base, onEdit }: { base: KbBase | null; onEdit: (b: KbBase)
         </Space>
       }
       extra={
-        <Space>
-          <Button size="small" icon={<EditOutlined />} onClick={() => onEdit(base)}>重命名</Button>
+        <Space wrap>
+          <Button size="small" onClick={() => navigate('/kb?tab=search&base=' + encodeURIComponent(base.id), { state: location.state })}>检索本库</Button>
+          {admin && <><Button size="small" icon={<EditOutlined />} onClick={() => onEdit(base)}>重命名</Button>
           <Tooltip title={base.is_default ? '默认库不可删除（系统保底库）' : '删除后文档转未归库（内容保留，不参与检索）'}>
           <Popconfirm
             title={`删除知识库「${base.name}」？`}
@@ -101,13 +108,13 @@ function BaseDetail({ base, onEdit }: { base: KbBase | null; onEdit: (b: KbBase)
               ? `将解除 ${base.documents} 份文档的本库归属，文档与索引保留；无其他归属的文档转入未归库，可随时重新归库。`
               : '该库暂无文档。'}
             disabled={base.is_default}
-            onConfirm={() => window.dispatchEvent(new CustomEvent('kb-delete-base', { detail: base.id }))}
+            onConfirm={() => onDelete(base.id)}
             okText="删除"
             okButtonProps={{ danger: true }}
           >
             <Button size="small" danger disabled={base.is_default} icon={<DeleteOutlined />}>删除</Button>
             </Popconfirm>
-          </Tooltip>
+          </Tooltip></>}
         </Space>
       }
     >
@@ -120,7 +127,7 @@ function BaseDetail({ base, onEdit }: { base: KbBase | null; onEdit: (b: KbBase)
         size="small"
         items={[
           { key: 'docs', label: '文档', children: <DocumentsTab baseId={base.id} /> },
-          { key: 'ext', label: '抽取确认', children: <ExtractionsTab baseId={base.id} /> },
+          ...(admin ? [{ key: 'ext', label: '抽取确认', children: <ExtractionsTab baseId={base.id} /> }] : []),
         ]}
       />
     </Card>
@@ -141,15 +148,22 @@ function PoolDetail() {
 }
 
 export default function KnowledgePage() {
-  const { modal, message } = App.useApp()
+  const { message } = App.useApp()
   const queryClient = useQueryClient()
-  const [activeKey, setActiveKey] = useState('pool')
+  const [params, setParams] = useSearchParams()
+  const admin = useAuthStore(s => s.roles.includes('admin'))
+  const location = useLocation()
+  const navigate = useNavigate()
+  const activeKey = params.get('base') || 'pool'
+  const setActiveKey = (base: string) => setParams({ tab: 'bases', base }, { state: location.state })
+  const tab = params.get('tab') || 'bases'
+  const origin = location.state?.sessionBack as string | undefined
   const [wizard, setWizard] = useState(false)
   const [editing, setEditing] = useState<KbBase | null>(null)
   const [editName, setEditName] = useState('')
   const [editDesc, setEditDesc] = useState('')
 
-  const basesQuery = useQuery({ queryKey: ['kb-bases'], queryFn: listBases })
+  const basesQuery = useQuery({ queryKey: ['kb-bases'], queryFn: listBases, enabled: tab === 'bases' })
   const bases: KbBase[] = basesQuery.data?.bases ?? []
   const activeBase = bases.find((b) => b.id === activeKey) ?? null
 
@@ -165,57 +179,27 @@ export default function KnowledgePage() {
     }
   }
 
-  // BaseDetail 内嵌 Popconfirm 经事件委托回调（避免在 Card extra 里层层传 modal）
-  if (typeof window !== 'undefined' && !(window as unknown as { __kbDelBound?: boolean }).__kbDelBound) {
-    ;(window as unknown as { __kbDelBound?: boolean }).__kbDelBound = true
-    window.addEventListener('kb-delete-base', (e) => {
-      const id = (e as CustomEvent<string>).detail
-      modal.confirm({
-        title: '确认删除该知识库？',
-        content: '文档与索引数据保留，仅解除归属关系；无其他归属的文档将转入未归库。',
-        okText: '删除',
-        okButtonProps: { danger: true },
-        onOk: () => doDeleteRef.current?.(id),
-      })
-    })
-  }
-  const doDeleteRef = useRefOf(doDelete)
+
 
   return (
     <div style={{ maxWidth: 1320, margin: '0 auto' }}>
-      <Tabs
-        items={[
-          {
-            key: 'kb',
-            label: '知识库',
-            children: (
-              <div style={{ display: 'grid', gridTemplateColumns: '240px minmax(0,1fr)', gap: 16, alignItems: 'start' }}>
-                <BaseListPane
-                  bases={bases}
-                  activeKey={activeKey}
-                  onPick={setActiveKey}
-                  loading={basesQuery.isLoading}
-                  onCreate={() => setWizard(true)}
-                />
-                {activeKey === 'pool'
-                  ? <PoolDetail />
-                  : (
-                    <BaseDetail
-                      base={activeBase}
-                      onEdit={(b) => { setEditing(b); setEditName(b.name); setEditDesc(b.description ?? '') }}
-                    />
-                  )}
-              </div>
-            ),
-          },
-          { key: 'search', label: '知识检索', children: <SearchTab /> },
-          { key: 'registry', label: '三库管理', children: <RegistryTab /> },
-          { key: 'references', label: '范例库', children: <ReferencesTab /> },
-          { key: 'providers', label: 'LLM 供应商', children: <ProvidersTab /> },
-          { key: 'graph', label: '图谱', children: <GraphTab /> },
-          { key: 'metadata', label: '元数据管理', children: <MetadataTab /> },
-        ]}
-      />
+      {origin && /^\/sessions\/[^/]+\//.test(origin) && <Button style={{ marginBottom: 8 }} onClick={() => navigate(origin, { state: { from: location.state?.from } })}>← 返回设计会话</Button>}
+      {tab === 'graph' ? <GraphTab /> :
+       tab === 'search' ? <SearchTab /> :
+       tab === 'references' ? <ReferencesTab /> :
+       admin && tab === 'registry' ? <RegistryTab /> :
+       admin && tab === 'metadata' ? <MetadataTab /> :
+       admin && tab === 'providers' ? <ProvidersTab /> :
+       tab === 'bases' ? (
+          <div className="sonar-split">
+            <BaseListPane bases={bases} activeKey={activeKey} onPick={setActiveKey}
+              loading={basesQuery.isLoading} onCreate={() => setWizard(true)} />
+            {activeKey === 'pool' ? <PoolDetail /> : (
+              <BaseDetail key={activeKey} onDelete={doDelete} base={activeBase}
+                onEdit={(b) => { setEditing(b); setEditName(b.name); setEditDesc(b.description ?? '') }} />
+            )}
+          </div>
+       ) : <Navigate replace to="/kb?tab=bases" state={location.state} />}
       <NewBaseWizard open={wizard} onClose={() => setWizard(false)} onCreated={(b) => setActiveKey(b.id)} />
       <Modal
         title="编辑知识库信息"
@@ -238,7 +222,7 @@ export default function KnowledgePage() {
           }
         }}
         onCancel={() => setEditing(null)}
-        destroyOnClose
+        destroyOnHidden
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div>
@@ -259,11 +243,4 @@ export default function KnowledgePage() {
       </Modal>
     </div>
   )
-}
-
-/** 简易 useLatestRef：事件委托回调始终拿到最新 doDelete（组件外不可用 hooks，此处手动）。 */
-function useRefOf<T>(value: T) {
-  const ref = { current: value }
-  ref.current = value
-  return ref
 }

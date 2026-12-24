@@ -50,6 +50,7 @@ def _patch_chain(monkeypatch, sandbox_results: list[dict], cached: dict | None, 
         return _sb(ok, "" if ok else "gp_VectorWithNullMagnitude")
 
     monkeypatch.setattr("cad_engine.sandbox.run_in_subprocess", fake_sandbox)
+    monkeypatch.setattr("agents.a3_cad.agent.inspect_step", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr("agents.a3_cad.agent._upload_artifacts",
                         lambda sid, step, script: (dict(STEP_REF), dict(SCRIPT_REF)))
     monkeypatch.setattr("storage.cache.codegen_cache_key", lambda *a, **k: "k")

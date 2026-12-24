@@ -145,6 +145,7 @@ class CodeSearchService:
         except Exception as exc:  # noqa: BLE001 - DB 不可达：降级不注入，恢复后自动重读
             logger.warning("范例 DB 源不可达（诚实降级不注入，恢复后下次访问自动重读）: %s", exc)
             self._db_error = True
+            self._db_fingerprint = None
             self._db_entries = None
             return
         self._db_error = False
@@ -168,6 +169,7 @@ class CodeSearchService:
             file_name = r["file_name"]
             entries.append({
                 "id": r["ref_id"],
+                "title": r.get("title"),
                 "file": file_name,
                 "domain": str(r.get("domain") or ""),
                 "domain_rules": r.get("domain_rules"),
@@ -194,6 +196,12 @@ class CodeSearchService:
                 cache[file_name] = ("", sha)
             else:
                 cache[file_name] = (content, sha)
+        # Refuse ambiguous content keyed by the same filename across two active records.
+        if len(entries) != len(cache):
+            from collections import Counter
+            for name, count in Counter(e["file"] for e in entries).items():
+                if count > 1:
+                    cache[name] = ("", "")
         self._db_entries = entries
         self._db_content_cache = cache
 
@@ -224,6 +232,62 @@ class CodeSearchService:
     # ------------------------------------------------------------------
     # A0-2：双信号评分 + 三级匹配（无匹配不注入错域默认文件）
     # ------------------------------------------------------------------
+    @staticmethod
+    def compatible(entry: dict, device_type: str) -> bool:
+        dt = (device_type or "").strip().casefold()
+        generic = {"声呐", "声纳", "设备", "系统", "声呐系统", "sonar", "水声", "其他", "未知"}
+        if not dt or dt in generic:
+            return False
+        if dt == str(entry.get("domain") or "").strip().casefold():
+            return True
+        for value in entry.get("sonar_types") or []:
+            alias = str(value).strip().casefold()
+            if len(alias) >= 2 and alias not in generic and (alias in dt or (len(dt) >= 2 and dt in alias)):
+                return True
+        return False
+
+    def plan_options(self, device_type: str) -> list[dict]:
+        options = []
+        for e in self._entries() or []:
+            name = str(e.get("file") or "")
+            content, digest = self._content_and_sha(name)
+            if not content:
+                continue
+            options.append({
+                "ref_id": str(e.get("id") or Path(name).stem), "file": name,
+                "title": e.get("title") or e.get("id") or name,
+                "description": e.get("description") or "", "kind": e.get("kind") or "script",
+                "domain": str(e.get("domain") or ""), "sha256": digest,
+                "catalog_version": str(e.get("catalog_version") or self._catalog_version),
+                "compatible": self.compatible(e, device_type),
+            })
+        return options
+
+    @property
+    def source(self) -> str:
+        return self._source
+
+    def resolve_plan(self, ir2: dict) -> tuple[str, Optional[dict]]:
+        plan = ir2.get("cad_plan") or {}
+        device = str(ir2.get("device_type") or "").strip()
+        if not plan:
+            return self.select_reference(ir2.get("design_document") or "", device_type=device or None)
+        if plan.get("mode") == "none":
+            self.last_reason = "manual_none"
+            return "", None
+        keys = ("ref_id", "sha256", "catalog_version", "kind")
+        options = [o for o in self.plan_options(device) if all(o[k] == plan.get(k) for k in keys)]
+        if plan.get("mode") != "manual" or len(options) != 1:
+            raise ValueError("指定模板已更换或停用，请重新选择并确认版本")
+        item = options[0]
+        if item["kind"] == "recipe" and not item["compatible"]:
+            raise ValueError("配方与设备类型不符，请修改需求或选择其他模板")
+        content, digest = self._content_and_sha(item["file"])
+        if not content or digest != item["sha256"]:
+            raise ValueError("模板内容变更，请重新选择")
+        self.last_reason = None
+        return content, {k: item[k] for k in (*keys, "file", "domain")} | {"grade": "manual"}
+
     def _exact_type_match(self, device_type: str) -> Optional[tuple[str, dict]]:
         """device_type 元数据精确匹配（T19.4，ADR-019 决策 3）。
 
@@ -236,15 +300,7 @@ class CodeSearchService:
         entries = self._entries()
         if not entries:
             return None
-        dt = device_type.strip().lower()
-        # 子串双向包含（对齐 A0-2 type_matched 语义）：A1 自由文本（如「侧扫声呐拖鱼」）
-        # 与注册词表短名（「拖鱼」）互相包含即命中——词表约束靠 gate1 核对，不做硬枚举
-        candidates = [
-            e for e in entries
-            if any(dt in t_l or t_l in dt
-                   for t_l in (str(t).strip().lower() for t in (e.get("sonar_types") or [])))
-            or str(e.get("domain") or "").strip().lower() == dt
-        ]
+        candidates = [e for e in entries if self.compatible(e, device_type)]
         candidates.sort(
             key=lambda e: (str(e.get("kind") or "script") != "recipe", str(e.get("id") or "")))
         for entry in candidates:
@@ -305,6 +361,9 @@ class CodeSearchService:
 
         candidates: list[tuple[float, str, dict]] = []
         for entry in entries:
+            # Keyword similarity alone must never select executable recipes.
+            if entry.get("kind") == "recipe":
+                continue
             filename = entry.get("file", "")
             if not filename:
                 continue

@@ -505,7 +505,7 @@ class GraphRAGSDK:
             """单条查询：先 local，失败则 basic"""
             result = await self.query_local(query, **kwargs)
             if result.get("success"):
-                return result
+                return {**result, "level": "local"}
             logger.debug(
                 "local_search 失败，降级到 basic_search: %s",
                 result.get("error", ""),
@@ -514,7 +514,7 @@ class GraphRAGSDK:
                 result = await self.query_basic(query, **kwargs)
             except Exception as e:
                 result = {"success": False, "error": str(e)}
-            return result
+            return {**result, "level": "basic"}
 
         async def _run_batch():
             tasks = [_query_with_fallback(q) for q in queries]

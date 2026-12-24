@@ -51,6 +51,10 @@ def ocr_image_bytes(png: bytes) -> str | None:
     if not KB_OCR_ENABLED:
         return None
     try:
+        from llm import route
+        if route.pinned():
+            logger.info("8B 文本模式跳过OCR请求")
+            return None
         from llm.adapter import active_provider
 
         provider = active_provider()

@@ -100,10 +100,10 @@ def test_probe_queries_segments_ir0():
 # ----------------------------------------------------------------------
 def _a5_ir2():
     return {"parameters": [
-        {"id": "P-001", "name": "缺陷参数", "value": 1, "unit": "-", "source_type": "case",
-         "source_ref": "k", "derivation": "d", "trace_id": "t1"},
-        {"id": "P-002", "name": "健康参数", "value": 2, "unit": "-", "source_type": "case",
-         "source_ref": "k", "derivation": "d", "trace_id": "t2"},
+        {"id": "P-001", "name": "缺陷参数", "value": 1, "unit": "-", "source_type": "estimated",
+         "source_ref": "IR1.objectives", "derivation": "d", "trace_id": "t1"},
+        {"id": "P-002", "name": "健康参数", "value": 2, "unit": "-", "source_type": "estimated",
+         "source_ref": "IR1.objectives", "derivation": "d", "trace_id": "t2"},
     ]}
 
 

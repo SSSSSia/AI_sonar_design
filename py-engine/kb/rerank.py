@@ -20,6 +20,7 @@ import os
 from typing import Any
 
 import httpx
+from llm import route
 
 logger = logging.getLogger("sonarcad.kb.rerank")
 
@@ -40,10 +41,12 @@ class RerankClient:
         self.last_error: str | None = None
 
     def available(self) -> bool:
-        return bool(self.endpoint and self.model)
+        return not route.pinned() and bool(self.endpoint and self.model)
 
     def rerank(self, query: str, documents: list[str], top_n: int | None = None) -> list[tuple[int, float]]:
         """重排：返回 [(原索引, 相关性分)] 按分数降序。失败抛异常（调用方决定降级）。"""
+        if route.pinned():
+            raise RuntimeError("8B 文本模式不调用外部重排序")
         headers = {}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"

@@ -3,6 +3,7 @@ package com.sonarcad.workflow.web;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sonarcad.workflow.audit.AuditRecorder;
 import com.sonarcad.workflow.session.DesignSessionEntity;
+import com.sonarcad.workflow.session.ProjectMemoryService;
 import com.sonarcad.workflow.session.ProjectVisibilityMapper;
 import com.sonarcad.workflow.session.SessionCleanupService;
 import com.sonarcad.workflow.session.SessionService;
@@ -30,16 +31,19 @@ public class SessionController {
     private final SessionCleanupService cleanupService;
     private final AuditRecorder auditRecorder;
     private final ProjectVisibilityMapper visibilityMapper;
+    private final ProjectMemoryService memories;
 
     public SessionController(SessionService sessionService, SessionCleanupService cleanupService,
-                             AuditRecorder auditRecorder, ProjectVisibilityMapper visibilityMapper) {
+                             AuditRecorder auditRecorder, ProjectVisibilityMapper visibilityMapper,
+                             ProjectMemoryService memories) {
         this.sessionService = sessionService;
         this.cleanupService = cleanupService;
         this.auditRecorder = auditRecorder;
         this.visibilityMapper = visibilityMapper;
+        this.memories = memories;
     }
 
-    private static boolean isAdmin(String roles) {
+    static boolean isAdmin(String roles) {
         if (roles == null) return false;
         for (String r : roles.split(",")) {
             if ("admin".equals(r.trim())) return true;
@@ -50,7 +54,8 @@ public class SessionController {
     /** kbIds 可选（PHASE-006 会话选库；null/空 = Agent 自主决策模式）。attachments 可选（T18.5 参考图片引用，≤3）。 */
     public record CreateSessionRequest(String projectId, String title, String requirement,
                                        java.util.List<String> kbIds,
-                                       java.util.List<com.sonarcad.workflow.session.AttachmentRef> attachments) {}
+                                       List<com.sonarcad.workflow.session.AttachmentRef> attachments,
+                                       List<String> memoryIds) {}
 
     @PostMapping
     @PreAuthorize("hasAnyRole('admin','designer')")
@@ -88,8 +93,10 @@ public class SessionController {
                 }
             }
         }
-        DesignSessionEntity created = sessionService.create(req.projectId(), req.title(), req.requirement(),
-                req.kbIds(), req.attachments(), userId);
+        DesignSessionEntity created = req.memoryIds() == null || req.memoryIds().isEmpty()
+                ? sessionService.create(req.projectId(), req.title(), req.requirement(), req.kbIds(), req.attachments(), userId)
+                : memories.createSession(req.projectId(), req.title(), req.requirement(), req.kbIds(), req.attachments(),
+                        userId, isAdmin(roles), req.memoryIds());
         auditRecorder.record(userId, "session.create", "session", created.getId(),
                 Map.of("title", req.title(), "project_id", req.projectId()), clientIp(request));
         return ApiResponse.ok(created);
@@ -132,7 +139,21 @@ public class SessionController {
         return ApiResponse.ok(sessionService.allowedEvents(id));
     }
 
-    public record FireEventRequest(String event) {}
+    public record FireEventRequest(String event, String stage, Integer version) {}
+    public record ReconcileRequest(String stage, Integer version) {}
+
+    /** 复用已落库的当前产物。和 failed 重试分开，不重算，不批准，不写回知识库。 */
+    @PostMapping("/{id}/reconcile")
+    @PreAuthorize("hasAnyRole('admin','designer')")
+    public ApiResponse<DesignSessionEntity> reconcile(@PathVariable String id, @RequestBody ReconcileRequest req,
+            @RequestHeader(value = "X-User-Id", required = false) String userId,
+            @RequestHeader(value = "X-User-Roles", required = false) String roles) {
+        if (!isAdmin(roles)) sessionService.assertVisible(sessionService.get(id), userId);
+        DesignSessionEntity result = sessionService.finishStage(id, req.stage(), req.version(), true);
+        auditRecorder.record(userId, "session.reconcile", "session", id,
+                Map.of("stage", req.stage(), "version", req.version(), "next", result.getCurrentStage()), null);
+        return ApiResponse.ok(result);
+    }
 
     @PostMapping("/{id}/events")
     @PreAuthorize("hasAnyRole('admin','designer')")
@@ -148,6 +169,9 @@ public class SessionController {
             event = PipelineEvent.valueOf(req.event());
         } catch (Exception e) {
             throw new IllegalArgumentException("未知事件: " + req.event());
+        }
+        if (event == PipelineEvent.STAGE_DONE) {
+            return ApiResponse.ok(sessionService.finishStage(id, req.stage(), req.version(), false));
         }
         return ApiResponse.ok(sessionService.fireEvent(id, event));
     }

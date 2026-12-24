@@ -60,6 +60,68 @@ EXTRACTOR_MESH = "cadquery-occt/trimesh"
 
 
 # ------------------------------------------------------------------------------
+def _axial_cylinders(solid) -> list[dict]:
+    """实体分段前读取 X 轴上的解析圆柱面，避免把网格分段半径当作设计半径。"""
+    rows = []
+    try:
+        for face in solid.Faces():
+            if face.geomType() != "CYLINDER":
+                continue
+            cyl = face._geomAdaptor()
+            if not hasattr(cyl, "Radius"):
+                cyl = cyl.Cylinder()
+            axis = cyl.Axis()
+            loc = axis.Location()
+            if abs(axis.Direction().X()) < 1 - 1e-9 or math.hypot(loc.Y(), loc.Z()) > 1e-5:
+                continue
+            orientation = face.wrapped.Orientation().name
+            if orientation not in ("TopAbs_FORWARD", "TopAbs_REVERSED"):
+                return []
+            bounds = face.BoundingBox()
+            rows.append({"radius": float(cyl.Radius()), "inner": orientation == "TopAbs_REVERSED",
+                         "x0": float(bounds.xmin), "x1": float(bounds.xmax)})
+    except Exception:
+        return []  # 缺少可验证的解析面时，不猜测半径
+    return rows
+
+
+def _axial_discs(solid) -> list[dict]:
+    """仅接受以 X 轴为中心的单边闭合圆端面，拒绝环、弧和同宽方形。"""
+    try:
+        faces = solid.Faces()
+        if len(faces) > 128:
+            return []
+        result = []
+        for face in faces:
+            if face.geomType() != "PLANE" or abs(face.normalAt().x) < 1 - 1e-9:
+                continue
+            edges = face.Edges()
+            if len(edges) != 1 or edges[0].geomType() != "CIRCLE" or not edges[0].IsClosed():
+                continue
+            center = edges[0].arcCenter()
+            if math.hypot(center.y, center.z) <= 1e-5:
+                result.append({"x": float(center.x), "radius": float(edges[0].radius())})
+        return result
+    except Exception:
+        return []
+
+
+def _plane_bounds(solid) -> list[list[float]]:
+    """保存小型熔合实体的端面包围盒，精确定位翼尖和截锥端面。"""
+    try:
+        faces = solid.Faces()
+        if len(faces) > 128:
+            return []
+        result = []
+        for face in faces:
+            if face.geomType() == "PLANE":
+                b = face.BoundingBox()
+                result.append([b.xmin, b.xmax, b.ymin, b.ymax, b.zmin, b.zmax])
+        return result
+    except Exception:
+        return []
+
+
 def inspect_step(step_bytes: bytes) -> dict:
     """STEP 字节 → 实测几何 JSON（契约见模块 docstring）。任何失败返回 {"ok": false}，不抛异常。
 
@@ -86,13 +148,17 @@ def inspect_step(step_bytes: bytes) -> dict:
         except Exception:
             solids = []
 
+        cylinders = _axial_cylinders(solids[0]) if len(solids) == 1 else []
+        planes = _plane_bounds(solids[0]) if cylinders else []
+        discs = _axial_discs(solids[0]) if planes else []
         if len(solids) > 1:
             parts = _parts_from_brep_solids(solids)
             method = "connected_components"
             extractor = EXTRACTOR_BREP
             overall_volume = sum(p["volume_mm3"] for p in parts)
         else:
-            parts, method, overall_bbox, overall_volume = _segment_by_mesh(shape, tol)
+            # 整体外包尺寸沿用镶嵌前的实体量测，网格只负责分段及守恒体积。
+            parts, method, overall_volume = _segment_by_mesh(shape, tol)
             extractor = EXTRACTOR_MESH
 
         if not parts:
@@ -106,6 +172,9 @@ def inspect_step(step_bytes: bytes) -> dict:
                 "part_count": len(parts),
             },
             "parts": _finalize(parts, overall_bbox),
+            "axial_cylinders": cylinders,
+            "plane_bounds": planes,
+            "axial_discs": discs,
             "meta": {
                 "extractor": extractor,
                 "tolerance_mm": round(tol, 4),
@@ -176,7 +245,7 @@ def _cylinder_stats_brep(solid) -> dict | None:
         return None
 
 
-def _segment_by_mesh(shape, tol: float) -> tuple[list[dict], str, list[float], float]:
+def _segment_by_mesh(shape, tol: float) -> tuple[list[dict], str, float]:
     """网格路径（单体/无 solid）：镶嵌 → trimesh → 三级降级分段。"""
     import trimesh
 
@@ -185,11 +254,9 @@ def _segment_by_mesh(shape, tol: float) -> tuple[list[dict], str, list[float], f
         vertices=[(v.x, v.y, v.z) for v in verts], faces=list(tris), process=True
     )
     if len(mesh.faces) == 0:
-        return [], "fallback_single", [0.0, 0.0, 0.0], 0.0
+        return [], "fallback_single", 0.0
     parts, method = _segment(mesh, tol)
-    b0, b1 = mesh.bounds
-    overall_bbox = [float(v) for v in (b1 - b0)]
-    return parts, method, overall_bbox, abs(float(mesh.volume))
+    return parts, method, abs(float(mesh.volume))
 
 
 # ------------------------------------------------------------------------------

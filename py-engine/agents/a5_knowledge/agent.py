@@ -6,7 +6,7 @@
 候选来源：
   1. LLM 整理（A-07 白名单：沉淀候选整理；输入仅 IR2/IR4 结构化事实，禁止虚构）；
   2. LLM 不可用/解析失败 → 确定性兜底（A-13）：通过校验的 formula 参数→constraint 候选、
-     case 参数组→case 候选。
+     明确需求与人工修订→case 候选。
 
 去重（dedup_status）：KB 文本比对（现态）+ Neo4j 查重（可达时）+ 批内同名；
 duplicate 候选附 dedup_refs 证据供审阅人裁决。输出经 ir5.schema.json 契约校验（A-04）。
@@ -14,17 +14,30 @@ duplicate 候选附 dedup_refs 证据供审阅人裁决。输出经 ir5.schema.j
 
 from __future__ import annotations
 
-import json
 import logging
+import re
 from typing import Any
 
 from agents.a1_requirement.agent import parse_llm_json
 from agents.a5_knowledge.prompts import CANDIDATE_EXTRACTION_PROMPT
 from ir_contract import validate_ir
+from llm.context_window import require_fit
 
 logger = logging.getLogger("sonarcad.a5")
 
 MAX_CANDIDATES = 8
+
+
+def _measurement_only(payload: dict[str, Any]) -> bool:
+    """只拦截把单次读数写成约束的明显表述。上下文可描述实测，显式容差仍可送审。"""
+    name = str(payload.get("name") or "")
+    expression = str(payload.get("expression") or "").strip()
+    zero = r"(?:偏差|误差)\s*(?:(?:应为|为|等于|[=＝:：])\s*)?0(?:\.0+)?\s*[%％](?!\s*[-~～—至到])"
+    if re.search(zero, f"{name} {expression}"):
+        return True
+    rule = expression or name
+    return bool("实测" in rule and re.search(r"(?<!不)一致(?:性)?[。.]?$", rule)
+                and not re.search(r"[<>≤≥±]|不超过|不得超过|以内", rule))
 
 
 class A5Agent:
@@ -47,10 +60,13 @@ class A5Agent:
         ir4: dict[str, Any] | None = None,
         source_refs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        params = ir2.get("parameters", [])
+        from solver.parameter_policy import execution_rows
         error_param_ids = self._error_param_ids(ir4)
+        params = [p for p in execution_rows(ir2.get("parameters", [])) if p["id"] not in error_param_ids]
+        excluded_names = {p["name"] for p in ir2.get("parameters", []) if p not in params}
+        ir2 = {**ir2, "parameters": params, "_excluded_names": excluded_names}
 
-        candidates, llm_ok = self._draft_candidates(ir1, ir2, ir4, error_param_ids)
+        candidates, llm_ok = self._draft_candidates(ir1, ir2, ir4, error_param_ids) if params else ([], False)
         if not candidates:
             candidates = self._fallback_candidates(params, error_param_ids)
             if candidates:
@@ -96,29 +112,38 @@ class A5Agent:
             f"- {p['id']} | {p['name']} = {p['value']} {p['unit']} | {p['source_type']}"
             for p in ir2.get("parameters", [])
         ) or "（无参数）"
+        excluded_names = ir2.get("_excluded_names", set())
+        allowed_ids = {p["id"] for p in ir2.get("parameters", [])}
         validation = (
             f"overall={ir4.get('overall')}; "
             + "; ".join(
                 f"[{i.get('severity')}] {i.get('constraint_id')}: {i.get('message', '')[:120]}"
                 for i in (ir4 or {}).get("issues", [])[:10]
+                if i.get("severity") != "unverified" and set(i.get("related_params") or []) <= allowed_ids
+                and not any(n in i.get("message", "") for n in excluded_names)
+                # A4 的几何复核通过记录只描述本次模型，不能据此推导普遍容差。
+                and not (i.get("severity") == "info" and (
+                    i.get("constraint_id") == "CHK-GEO-NUM" or str(i.get("constraint_id")).startswith("CHK-SEM-")
+                ))
             )
             if ir4 else "（无校验报告）"
         )
         objectives = "\n".join(
             f"- {o.get('dimension')}: {o.get('value')}" for o in (ir1 or {}).get("objectives", [])
+            if o.get("explicit") is True and o.get("dimension") not in excluded_names
         ) or "（无目标记录）"
         try:
-            raw = self._llm.chat(
-                [
-                    {"role": "system", "content": "你是声呐装备设计知识整理专家。仅输出 JSON 对象。"},
-                    {"role": "user", "content":
-                        f"{CANDIDATE_EXTRACTION_PROMPT}\n\n=== 设计目标 ===\n{objectives}"
-                        f"\n\n=== 参数表（id|名称=值 单位|来源）===\n{param_table}"
-                        f"\n\n=== 校验结论 ===\n{validation}"},
-                ],
-                max_tokens=2048,
-                temperature=0.2,
-            )
+            messages = [
+                {"role": "system", "content": "你是声呐装备设计知识整理专家。仅输出 JSON 对象。"
+                 "单次实测结果、校验通过或零偏差不能作为通用设计约束。"},
+                {"role": "user", "content":
+                    f"{CANDIDATE_EXTRACTION_PROMPT}\n\n=== 设计目标 ===\n{objectives}"
+                    f"\n\n=== 参数表（id|名称=值 单位|来源）===\n{param_table}"
+                    f"\n\n=== 校验结论 ===\n{validation}"},
+            ]
+            max_tokens = 2048
+            require_fit(messages, max_tokens)
+            raw = self._llm.chat(messages, max_tokens=max_tokens, temperature=0.2)
             data = parse_llm_json(raw)
             if not data or not isinstance(data.get("candidates"), list):
                 raise ValueError("LLM 输出缺少 candidates 数组")
@@ -136,6 +161,8 @@ class A5Agent:
         error_ids = error_param_ids or set()
         error_names = {str(p.get("name")) for p in ir2.get("parameters", [])
                        if str(p.get("id")) in error_ids}
+
+        error_names.update(ir2.get("_excluded_names", ()))
 
         def _touches_error(pl: dict[str, Any]) -> bool:
             names: list[str] = []
@@ -163,7 +190,7 @@ class A5Agent:
                 checked: list[dict[str, Any]] = []
                 for p in payload.get("params", [])[:20]:
                     ref = by_name.get(str(p.get("name")))
-                    if ref is None:
+                    if ref is None or ref["name"] in error_names:
                         continue  # 原表没有的参数一律丢弃（禁止虚构）
                     checked.append({"name": ref["name"], "value": ref["value"], "unit": ref.get("unit", "-")})
                 if not checked:
@@ -172,8 +199,9 @@ class A5Agent:
             if item["type"] == "relation":
                 if not (payload.get("from") or {}).get("name") or not (payload.get("to") or {}).get("name"):
                     continue
-            if item["type"] == "constraint" and not str(payload.get("name") or "").strip():
-                continue
+            if item["type"] == "constraint":
+                if not str(payload.get("name") or "").strip() or _measurement_only(payload):
+                    continue
             payload = self._attach_source_traces(payload, by_name)
             out.append({"type": item["type"], "payload": payload, "dedup_status": "new"})
         return out
@@ -220,19 +248,19 @@ class A5Agent:
         case_params = [
             {"name": p["name"], "value": p["value"], "unit": p.get("unit", "-")}
             for p in params
-            if p.get("source_type") == "case" and p["id"] not in error_param_ids
+            if p.get("source_ref") in ("IR1.objectives", "E1/manual", "E1/geometry") and p["id"] not in error_param_ids
         ]
         if case_params:
             case_traces = [
                 p.get("trace_id") for p in params
-                if p.get("source_type") == "case" and p["id"] not in error_param_ids and p.get("trace_id")
+                if p.get("source_ref") in ("IR1.objectives", "E1/manual", "E1/geometry") and p["id"] not in error_param_ids and p.get("trace_id")
             ]
             candidates.append({
                 "type": "case",
                 "payload": {
                     "name": "设计会话案例参数组（审阅关通过）",
                     "params": case_params,
-                    "context": "经人工审阅关通过的设计会话中采纳的案例参数取值",
+                    "context": "来自明确需求及人工修订，仅供本次设计案例核对",
                     "source_trace_ids": [t for t in case_traces if t],
                 },
                 "dedup_status": "new",

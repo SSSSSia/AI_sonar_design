@@ -11,7 +11,7 @@ from itertools import product
 from typing import Any
 
 from solver import units
-from solver.formulas import REGISTRY, SYMBOL_ALIASES
+from solver.formulas import REGISTRY, parameter_key
 
 # 组合爆炸保护：候选组合超过该值时按符号均匀截断
 MAX_COMBOS = 500
@@ -29,12 +29,12 @@ def candidate_pools(params: list[dict[str, Any]]) -> dict[str, list[dict[str, An
     for p in params or []:
         if p.get("source_type") not in ("case", "estimated"):
             continue
-        symbol = SYMBOL_ALIASES.get(p.get("name") or "", p.get("name"))
+        symbol = parameter_key(p.get("name") or "")
         if symbol not in _ALL_SYMBOLS:
             continue
         spec = next((sp for sp in REGISTRY.values() if symbol in sp.symbols), None)
         try:
-            value = units.to_symbol_unit(p.get("value"), spec.symbol_unit(symbol) if spec else "")
+            value = units.parameter_value(p, spec.symbol_unit(symbol) if spec else "")
         except units.UnresolvableQuantity:
             continue
         pools.setdefault(symbol, []).append({
@@ -51,9 +51,10 @@ def propagate_interval(formula_key: str, pools: dict[str, list[dict[str, Any]]])
     默认值符号（如 c=1500）若无候选则取 defaults。
     """
     spec = REGISTRY[formula_key]
-    needed = spec.required_symbols()
-    if any(s not in pools for s in needed):
+    if any(not pools.get(s) for s in spec.required_symbols()):
         return None
+    # 可选输入也参与枚举，只有未提供该量时才代入默认值。
+    needed = [s for s in spec.symbols if pools.get(s)]
     options: list[list[float]] = []
     for s in needed:
         values = [c["value"] for c in pools[s]]

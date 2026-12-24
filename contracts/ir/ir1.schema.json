@@ -12,6 +12,98 @@
     "retrieved_context"
   ],
   "properties": {
+    "memory_refs": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "key",
+          "name",
+          "value",
+          "unit",
+          "source_session_id",
+          "source_ir2_version"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$"
+          },
+          "key": {
+            "enum": [
+              "spacing",
+              "count",
+              "speed",
+              "hull_radius",
+              "hull_length"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "value": {
+            "type": "string",
+            "pattern": "^[0-9]{1,16}(\\.[0-9]{1,16})?$"
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_session_id": {
+            "type": "string",
+            "pattern": "^(?:[a-fA-F0-9]{32}|[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12})$"
+          },
+          "source_ir2_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "conditions": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "device_type": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "frequency_hz": {
+                "type": "string",
+                "pattern": "^(?!0(?:\\.0+)?$)[0-9]{1,16}(?:\\.[0-9]{1,16})?$"
+              },
+              "sound_speed_mps": {
+                "type": "string",
+                "pattern": "^(?!0(?:\\.0+)?$)[0-9]{1,16}(?:\\.[0-9]{1,16})?$"
+              },
+              "depth_m": {
+                "type": "string",
+                "pattern": "^(?!0(?:\\.0+)?$)[0-9]{1,16}(?:\\.[0-9]{1,16})?$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "brief_notes": {
+      "description": "本次用户输入的原句。start 是 IR0.raw_text 内从零开始的字符偏移。",
+      "type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/note"}
+    },
+    "parameter_confirmations": {
+      "type": "array",
+      "description": "人工修订时同名参考值及其原方案版本。仅用于追溯，实际取值以当前明确目标为准。",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["dimension", "version", "param_id", "source_ref", "value", "unit"],
+        "properties": {
+          "dimension": {"type": "string"}, "version": {"type": "integer", "minimum": 1},
+          "param_id": {"type": "string"}, "source_ref": {"type": "string"},
+          "value": {"type": "string"}, "unit": {"type": "string"}
+        }
+      }
+    },
     "objectives": {
       "type": "array",
       "description": "结构化设计目标",
@@ -58,6 +150,39 @@
         "$ref": "#/$defs/knowledge_ref"
       },
       "description": "检索回的知识条目引用"
+    },
+    "retrieval_trace": {
+      "description": "每条原始子查询的只读检索决策。candidate 表示有原文候选，不能据此判定充分。",
+      "type": "array", "minItems": 4, "maxItems": 8,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["query", "status", "decision", "stop_reason", "evidence_indices", "attempts"],
+        "properties": {
+          "query": {"type": "string"},
+          "status": {"$ref": "#/$defs/retrieval_status"},
+          "decision": {"enum": ["candidate", "review"]},
+          "stop_reason": {"enum": ["document_found", "no_new_evidence", "round_limit", "budget_limit", "unavailable"]},
+          "evidence_indices": {
+            "description": "去重后实际交付给 A2 的 retrieved_context 下标，从零开始。",
+            "type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 0, "maximum": 15}
+          },
+          "attempts": {
+            "type": "array", "maxItems": 2,
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["query", "level", "status", "elapsed_ms", "document_count", "graph_count"],
+              "properties": {
+                "query": {"type": "string"},
+                "level": {"type": "string"},
+                "status": {"$ref": "#/$defs/retrieval_status"},
+                "elapsed_ms": {"type": "integer", "minimum": 0},
+                "document_count": {"type": "integer", "minimum": 0},
+                "graph_count": {"type": "integer", "minimum": 0}
+              }
+            }
+          }
+        }
+      }
     },
     "device_type": {
       "type": "string",
@@ -114,6 +239,18 @@
     }
   },
   "$defs": {
+    "note": {
+      "type": "object", "additionalProperties": false,
+      "required": ["topic", "quote", "start"],
+      "properties": {
+        "topic": {"type": "string", "minLength": 1},
+        "quote": {"type": "string", "minLength": 1, "maxLength": 240},
+        "start": {"type": "integer", "minimum": 0}
+      }
+    },
+    "retrieval_status": {
+      "enum": ["document", "graph_only", "summary_only", "empty", "error"]
+    },
     "knowledge_ref": {
       "type": "object",
       "description": "知识条目引用（E2 溯源的最小单元）",
@@ -131,6 +268,14 @@
         "location": {
           "type": "string",
           "description": "页码/章节位置（宪法 §6 ②，供溯源与引用映射）"
+        },
+        "tail_notes": {
+          "description": "快照前缀之外的描述原句，字符偏移相对去除首尾空白的命中片段。仅用于文档。",
+          "type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/note"}
+        },
+        "snippet_truncated": {
+          "type": "boolean",
+          "description": "片段达到 A1 字符上限时，标明是否裁去剩余原文。旧版无此标记。"
         },
         "snippet": {
           "type": "string",

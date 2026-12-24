@@ -147,7 +147,7 @@ def _evaluate(expr: str, table: dict[str, float]) -> tuple[str, str]:
         return "invalid", f"表达式解析失败（{exc}）"
     missing = {str(s) for s in parsed.free_symbols} - set(table)
     if missing:
-        return "uncovered", f"引用符号 {sorted(missing)} 在 IR2 参数 derivation 中无对应值"
+        return "uncovered", f"缺少参数推导记录中的取值（{'、'.join(sorted(missing))}），请核对原始依据"
     if not isinstance(parsed, sympy.logic.boolalg.Boolean):  # Relational 亦为 Boolean 子类
         return "invalid", "表达式须为可判定的布尔表达式（如 outer_diameter <= 325）"
     try:
@@ -165,6 +165,18 @@ def _evaluate(expr: str, table: dict[str, float]) -> tuple[str, str]:
     return "violation", f"代入 {used} 后不成立"
 
 
+def _applies(spec: StandardSpec, name: str) -> bool:
+    """兼容旧演示库过宽的关键词。用户自行登记的规则仍按其适用对象匹配。"""
+    if not spec.applies_to or spec.applies_to not in name:
+        return False
+    if (spec.code, spec.name, spec.applies_to) == ("DEMO-STD-006", "拖曳长度上限【演示】", "拖曳") and spec.expr == "tow_length <= 300":
+        # 拖曳距离/缆长与拖曳速度、拖曳环尺寸无关。
+        return any(word in name for word in ("拖曳长度", "拖曳缆长", "拖曳电缆长", "拖曳距离"))
+    if (spec.code, spec.name, spec.applies_to) == ("DEMO-STD-003", "声呐罩最大外径【演示】", "外径") and spec.expr == "outer_diameter <= 325":
+        return any(word in name for word in ("声呐罩", "声纳罩", "耐压壳", "耐压段", "耐压舱"))
+    return True
+
+
 def check_param(param: dict[str, Any],
                 all_params: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """对单个 source_type=standard 的参数给出核对结论。
@@ -177,7 +189,7 @@ def check_param(param: dict[str, Any],
     """
     name = param.get("name") or ""
     params = all_params if all_params is not None else [param]
-    matched = [s for s in _all_standards() if s.applies_to and s.applies_to in name]
+    matched = [s for s in _all_standards() if _applies(s, name)]
     if not matched:
         return {
             "status": "pending",

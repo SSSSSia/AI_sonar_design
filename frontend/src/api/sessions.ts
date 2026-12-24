@@ -20,6 +20,8 @@ export function createSession(body: {
   projectId: string
   title: string
   requirement: string
+  /** 本次主动选择的历史参数版本，不随草稿保存 */
+  memoryIds?: string[]
   /** 知识库多选（PHASE-006）；不传/空数组 = Agent 自主决策模式 */
   kbIds?: string[]
   /** 参考图片引用（T18.5）；不传 = 纯文本需求（IR0 旧形态） */

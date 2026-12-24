@@ -132,6 +132,12 @@ SYMBOL_ALIASES: dict[str, str] = {
 }
 
 
+def parameter_key(name: str) -> str:
+    """只将已登记的英文别名折叠大小写，不合并未登记名称或独立符号 D 和 d。"""
+    name = name.strip()
+    return SYMBOL_ALIASES.get(name.lower(), name)
+
+
 def available_inputs(params: dict[str, Any]) -> dict[str, float]:
     """把已有参数（含别名）归一为公式符号候选集（T14.3 单位感知）。
 
@@ -139,14 +145,21 @@ def available_inputs(params: dict[str, Any]) -> dict[str, float]:
     裸数值按登记单位直取（16 → n=16，兼容 v0.6 前契约）；量纲冲突/未知单位/
     范围表达 → 该候选剔除（宁缺勿错，不再 _first_number 取首数）。
     """
+    from solver.parameter_policy import READY, state
     out: dict[str, float] = {}
     for k, v in params.items():
-        key = SYMBOL_ALIASES.get(k, k)
+        if isinstance(v, dict) and state(v) not in READY:
+            continue
+        key = parameter_key(k)
         if key in out:
             continue  # 先到先得：调用方按"目标值优先于提取值"的顺序传入
         spec = _spec_of_symbol(key)
         try:
-            value = units.to_symbol_unit(v, spec.symbol_unit(key)) if spec else _first_number(v)
+            if spec:
+                param = v if isinstance(v, dict) else {"value": v}
+                value = units.parameter_value(param, spec.symbol_unit(key))
+            else:
+                value = _first_number(v)
         except units.UnresolvableQuantity:
             continue
         if value is not None:
@@ -179,10 +192,12 @@ def evaluate_available(known: dict[str, Any]) -> list[dict[str, Any]]:
     A-07：这里产出数值；LLM 只负责在 IR2 中引用。计算失败的公式如实跳过（记入 derivation 不伪装）。
     """
     inputs = available_inputs(known)
+    # 显式给定但单位矛盾的可选输入不能静默改用默认值。
+    provided = {parameter_key(k) for k in known}
     results: list[dict[str, Any]] = []
     for spec in REGISTRY.values():
         missing = [s for s in spec.required_symbols() if s not in inputs]
-        if missing:
+        if missing or any(k in provided and k not in inputs for k in spec.defaults or {}):
             continue
         kwargs = {s: inputs[s] for s in spec.symbols if s in inputs}
         kwargs.update({s: v for s, v in (spec.defaults or {}).items() if s not in kwargs})

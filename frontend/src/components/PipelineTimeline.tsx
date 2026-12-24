@@ -15,19 +15,21 @@ export interface PipelineNodeState {
  */
 export function buildTimeline(currentStage: string | null | undefined, status: string): PipelineNodeState[] {
   const nodes: { key: string; label: string; gate?: boolean }[] = [
-    { key: 'A1', label: 'A1 需求解析' },
-    { key: 'A2', label: 'A2 方案生成' },
-    { key: 'gate1', label: '审阅关①', gate: true },
-    { key: 'A3', label: 'A3 CAD 建模' },
-    { key: 'A4', label: 'A4 合规校验' },
-    { key: 'gate2', label: '审阅关②', gate: true },
-    { key: 'A5', label: 'A5 知识沉淀' },
+    { key: 'A1', label: '需求解析' },
+    { key: 'A2', label: '方案生成' },
+    { key: 'gate1', label: '确认方案', gate: true },
+    { key: 'A3', label: 'CAD 建模' },
+    { key: 'A4', label: '合规校验' },
+    { key: 'gate2', label: '审阅模型', gate: true },
+    { key: 'A5', label: '知识归档' },
   ]
   const idx = nodes.findIndex((n) => n.key === currentStage)
   const failed = status === 'failed'
   return nodes.map((n, i) => {
     let state: PipelineNodeState['state'] = 'pending'
-    if (status === 'completed') state = 'done'
+    if (status === 'pending') state = 'pending'
+    else if (status === 'completed') state = 'done'
+    else if (currentStage === 'knowledge') state = i === nodes.length-1 ? 'active' : 'done'
     else if (failed && idx >= 0 && i <= idx) state = i === idx ? 'failed' : 'done'
     else if (idx >= 0 && i < idx) state = 'done'
     else if (i === idx) state = 'active'
@@ -48,13 +50,13 @@ const C = {
 export function PipelineTimeline({ nodes, percent }: { nodes: PipelineNodeState[]; percent?: number }) {
   return (
     <div style={{ padding: '10px 4px 2px' }}>
-      <div style={{ display: 'flex', alignItems: 'flex-start', overflowX: 'auto' }}>
+      <div style={{ display: 'flex', alignItems: 'flex-start', overflowX: 'auto', paddingBlock: 3 }}>
         {nodes.map((n, i) => {
           const active = n.state === 'active'
           const gateActive = active && n.gate
           const filled = n.state === 'done' || gateActive || n.state === 'failed'
           return (
-            <div key={n.key} style={{ flex: 1, minWidth: 92, textAlign: 'center', position: 'relative' }}>
+            <div key={n.key} aria-current={active ? 'step' : undefined} style={{ flex: 1, minWidth: 82, textAlign: 'center', position: 'relative' }}>
               {i > 0 && (
                 <span
                   style={{
@@ -81,7 +83,7 @@ export function PipelineTimeline({ nodes, percent }: { nodes: PipelineNodeState[
                 {n.state === 'done' ? <CheckCircleFilled />
                   : gateActive ? <PauseCircleFilled />
                   : n.state === 'failed' ? <ExclamationCircleFilled />
-                  : n.key}
+                  : i+1}
               </div>
               <div
                 style={{

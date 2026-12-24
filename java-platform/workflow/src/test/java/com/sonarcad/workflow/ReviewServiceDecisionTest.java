@@ -41,6 +41,10 @@ class ReviewServiceDecisionTest {
         sessionService = mock(SessionService.class);
         taskPublisher = mock(TaskPublisher.class);
         writebackClient = mock(KnowledgeWritebackClient.class);
+        when(reviewRecordMapper.insert(any(ReviewRecordEntity.class))).thenAnswer(a -> {
+            a.<ReviewRecordEntity>getArgument(0).setId("review-1");
+            return 1;
+        });
         traceChainMapper = mock(com.sonarcad.workflow.session.TraceChainMapper.class);
         service = new ReviewService(sessionMapper, irSnapshotMapper, reviewRecordMapper,
                 traceChainMapper, sessionService, taskPublisher, writebackClient,
@@ -69,11 +73,11 @@ class ReviewServiceDecisionTest {
     @Test
     void gate1ApproveResumesToA3AndPublishes() {
         when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate1"));
-        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 1, "{}"));
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 1, "{\"parameters\":[{\"value\":100,\"source_type\":\"estimated\",\"source_ref\":\"IR1.objectives\"}]}"));
 
         Map<String, Object> effects = service.decide("s1", "gate1", "approved", null, null, null, "reviewer-1", null);
 
-        verify(sessionService).resumeFromGate("s1", "A3");
+        verify(sessionService).resumeFromGate("s1", "gate1", "A3");
         verify(taskPublisher).publishA3Task("s1");
         assertEquals("approved", effects.get("decision"));
         ArgumentCaptor<ReviewRecordEntity> record = ArgumentCaptor.forClass(ReviewRecordEntity.class);
@@ -99,15 +103,17 @@ class ReviewServiceDecisionTest {
                         "suggestion", "back_to_A2"))));
         when(irSnapshotMapper.selectOne(any()))
                 .thenReturn(snapshot("IR3", 1, "{}"))   // 被审主快照
-                .thenReturn(snapshot("IR4", 1, ir4));   // 驳回目标推断
+                .thenReturn(snapshot("IR4", 1, ir4))
+                .thenReturn(snapshot("IR1", 2, "{}"));
 
         service.decide("s1", "gate2", "rejected", List.of("参数不合理"), null, null, "reviewer-1", null);
 
-        verify(sessionService).resumeFromGate("s1", "A2");
+        verify(sessionService).resumeFromGate("s1", "gate2", "A2");
         verify(irSnapshotMapper).markInvalidated(eq("s1"), eq(List.of("IR2", "IR3", "IR4", "IR5")));
-        verify(taskPublisher).publishA2Task("s1");
+        verify(taskPublisher).publishRework("s1", "A2", "review-1");
         ArgumentCaptor<ReviewRecordEntity> record = ArgumentCaptor.forClass(ReviewRecordEntity.class);
         verify(reviewRecordMapper).insert(record.capture());
+        assertEquals("IR1-2", JSON.readTree(record.getValue().getAnnotations()).path("input_snapshot_id").asText());
         assertTrue(record.getValue().getAnnotations().contains("back_to_A2")
                 || record.getValue().getAnnotations().contains("A2"));
     }
@@ -115,13 +121,14 @@ class ReviewServiceDecisionTest {
     @Test
     void gate2RejectExplicitReworkA3InvalidatesFromIR3() {
         when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate2"));
-        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR3", 2, "{}"));
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR3", 2, "{}"))
+                .thenReturn(snapshot("IR2", 3, "{}"));
 
         Map<String, Object> effects = service.decide("s1", "gate2", "rejected", null, "A3", null, "reviewer-1", null);
 
-        verify(sessionService).resumeFromGate("s1", "A3");
+        verify(sessionService).resumeFromGate("s1", "gate2", "A3");
         verify(irSnapshotMapper).markInvalidated(eq("s1"), eq(List.of("IR3", "IR4", "IR5")));
-        verify(taskPublisher).publishA3Task("s1");
+        verify(taskPublisher).publishRework("s1", "A3", "review-1");
         assertEquals("A3", effects.get("rework_stage"));
     }
 
@@ -257,11 +264,11 @@ class ReviewServiceDecisionTest {
     @Test
     void matchingExpectedVersionPassesThrough() {
         when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate1"));
-        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 2, "{}"));
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 2, "{\"parameters\":[{\"value\":100,\"source_type\":\"estimated\",\"source_ref\":\"IR1.objectives\"}]}"));
 
         service.decide("s1", "gate1", "approved", null, null, null, "r", 2);
 
-        verify(sessionService).resumeFromGate("s1", "A3");
+        verify(sessionService).resumeFromGate("s1", "gate1", "A3");
     }
 
     @Test
@@ -273,5 +280,45 @@ class ReviewServiceDecisionTest {
         assertThrows(ResponseStatusException.class,
                 () -> service.decide("s1", "knowledge", "rejected", null, null, null, "r", 1));
         verifyNoInteractions(writebackClient);
+    }
+
+    @Test
+    void clickingApprovalCannotAdoptLiteratureAlone() {
+        when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate1"));
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 1,
+                "{\"parameters\":[{\"value\":100,\"source_type\":\"case\",\"usage_state\":\"confirmed\"}]}"));
+        assertThrows(ResponseStatusException.class,
+                () -> service.decide("s1", "gate1", "approved", null, null, null, "r", 1));
+        verifyNoInteractions(taskPublisher);
+    }
+
+    @Test
+    void gate1ConflictStopsBeforeApproval() {
+        when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate1"));
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 1,
+                "{\"parameter_reviews\":[{\"reason\":\"conflict\"}]}"));
+        assertThrows(ResponseStatusException.class,
+            () -> service.decide("s1", "gate1", "approved", null, null, null, "r", 1));
+        verifyNoInteractions(taskPublisher);
+    }
+
+    @Test
+    void gate1RejectCanRefocusEvidenceSearch() {
+        when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate1"));
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 1, "{}"))
+                .thenReturn(snapshot("IR0", 1, "{}"));
+        service.decide("s1", "gate1", "rejected", List.of("补查依据"), "A1", null, "r", 1);
+        verify(taskPublisher).publishRework("s1", "A1", "review-1");
+    }
+
+    @Test
+    void deterministicRecipeRefusesTextOnlyBeforeInvalidatingModel() {
+        when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate2"));
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR3", 1,
+                "{\"reference_used\":{\"generation_source\":\"deterministic_recipe\"}}"));
+        assertThrows(ResponseStatusException.class,
+            () -> service.decide("s1", "gate2", "rejected", List.of("换颜色"), "A3", null, "r", 1));
+        verify(irSnapshotMapper, never()).markInvalidated(any(), any());
+        verifyNoInteractions(taskPublisher);
     }
 }

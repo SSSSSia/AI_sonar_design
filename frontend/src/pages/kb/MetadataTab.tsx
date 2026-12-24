@@ -1,6 +1,7 @@
+import { ConfirmSwitch } from './ConfirmSwitch'
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Button, Form, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Typography } from 'antd'
+import { App, Button, Form, Input, Modal, Popconfirm, Select, Space, Table, Tag, Typography } from 'antd'
 import type { TableProps } from 'antd'
 import { PlusOutlined } from '@ant-design/icons'
 import {
@@ -176,17 +177,13 @@ export default function MetadataTab() {
   }
 
   const active = CATEGORIES.find((c) => c.key === category)!
-  const extraOps = category === 'prompt_templates'
-    ? [
-        { title: '启用', key: 'on', width: 90, render: (_: unknown, r: MetadataRow) => (
-          <Switch size="small" checked={!!r.enabled} onChange={() => void toggleEnable(r)} />
-        ) },
-      ]
-    : [
-        { title: '启用', key: 'on', width: 90, render: (_: unknown, r: MetadataRow) => (
-          <Switch size="small" checked={!!r.enabled} onChange={() => void toggleEnable(r)} />
-        ) },
-      ]
+  const extraOps = [
+    { title: '启用', key: 'on', width: 90, render: (_: unknown, r: MetadataRow) => (
+      <ConfirmSwitch checked={!!r.enabled} name={String(r.name ?? [r.install_form,r.functional_system].filter(Boolean).join(' · ')) + (r.version ? ' v'+r.version : '')}
+        description={category === 'prompt_templates' && !r.enabled ? '同一模板的其他版本将自动停用。' : '修改将影响后续设计可用的' + active.label + '。'}
+        onConfirm={() => toggleEnable(r)} />
+    ) },
+  ]
 
   return (
     <div>

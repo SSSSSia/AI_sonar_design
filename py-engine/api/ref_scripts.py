@@ -24,7 +24,8 @@ import yaml
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
-from api.authz import require_admin, require_user
+from api.authz import require_admin, require_user, require_writer
+from cad_engine.reference import CodeSearchService
 from cad_engine import recipe
 from storage import object_store, ref_store
 
@@ -410,6 +411,90 @@ def import_catalog(req: ImportRequest | None = None, user: str = Depends(require
 # ----------------------------------------------------------------------
 # B3 候选沉淀（T16.3，ADR-015 v1.1 §9）：真实 gate2 批准 → pending 范例候选
 # ----------------------------------------------------------------------
+class PlanRequest(BaseModel):
+    version: int
+    mode: str = "auto"
+    ref_id: str = ""
+    sha256: str = ""
+    catalog_version: str = ""
+    kind: str = ""
+
+
+def _preview_plan(ir2: dict, svc: CodeSearchService) -> dict:
+    options = svc.plan_options(ir2.get("device_type") or "")
+    result = {"source": svc.source, "options": options, "plan": ir2.get("cad_plan"), "matched": False}
+    try:
+        from solver.parameter_policy import cad_input
+        ir2 = cad_input(ir2)
+        content, match = svc.resolve_plan(ir2)
+        if not match:
+            return {**result, "reason": svc.last_reason}
+        result.update(matched=True, match=match)
+        if match["kind"] == "recipe":
+            schema, _ = recipe.parse_recipe(content, origin=match["ref_id"])
+            bound, missing, _ = recipe.check_coverage_full(schema, ir2.get("parameters") or [])
+            result.update(required=[{"id": p.get("id"), "name": p.get("name_match"), "unit": p.get("unit")}
+                                    for p in schema.get("required") or []], bound=bound, missing=missing)
+        return result
+    except Exception as exc:
+        logger.warning("模板预检失败: %s", exc)
+        return {**result, "error": str(exc)[:180] if isinstance(exc, ValueError) else "无法解析模板，请更换模板或检查模板库"}
+
+
+@router.get("/sessions/{sid}/plan")
+def preview_session_plan(sid: str, version: int) -> dict:
+    from storage import ir_store
+
+    record = ir_store.get_snapshot_full(sid, "IR2", version)
+    if not record or record["invalidated_at"]:
+        raise HTTPException(409, "方案已变更，请刷新")
+    return _preview_plan(record["content"], CodeSearchService())
+
+
+@router.post("/sessions/{sid}/plan")
+def save_session_plan(sid: str, req: PlanRequest, user: str = Depends(require_writer)) -> dict:
+    import json
+    from storage import ir_store
+    from ir_contract import validate_ir, SCHEMA_VERSION
+
+    if req.mode not in {"auto", "manual", "none"}:
+        raise HTTPException(400, "未知建模策略")
+    plan = None
+    if req.mode == "manual":
+        plan = {k: getattr(req, k) for k in ("mode", "kind", "ref_id", "sha256", "catalog_version")}
+    elif req.mode == "none":
+        plan = {"mode": "none"}
+    if plan and req.mode == "manual":
+        service = CodeSearchService()
+        service.plan_options("")  # Warm the catalogue outside the transaction.
+    with ir_store._connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT pipeline_status, current_stage FROM design_sessions WHERE id=%s FOR UPDATE", (sid,))
+        if cur.fetchone() != ("paused", "gate1"):
+            raise HTTPException(409, "仅可在方案审阅暂停时修改建模策略")
+        cur.execute("""SELECT version, content, invalidated_at FROM ir_snapshots
+                       WHERE session_id=%s AND ir_type='IR2' ORDER BY version DESC LIMIT 1""", (sid,))
+        row = cur.fetchone()
+        if not row or row[0] != req.version or row[2]:
+            raise HTTPException(409, "方案已变更，请刷新核对后重试")
+        data = row[1]
+        if data.get("cad_plan") == plan:
+            return {"version": row[0]}
+        data.pop("cad_plan", None)
+        if plan:
+            data["cad_plan"] = plan
+        if req.mode == "manual":
+            try:
+                service.resolve_plan(data)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+        validate_ir("IR2", data)
+        cur.execute("""INSERT INTO ir_snapshots (session_id,ir_type,version,schema_version,content,created_by)
+                       VALUES (%s,'IR2',%s,%s,%s,%s)""",
+                    (sid, row[0]+1, SCHEMA_VERSION, json.dumps(data, ensure_ascii=False), "user"))
+    logger.info("CAD strategy session=%s version=%s mode=%s updated by %s", sid, row[0]+1, req.mode, user)
+    return {"version": row[0]+1}
+
+
 class RecipeCoverageRequest(BaseModel):
     device_type: str
     ir2_parameters: list[dict[str, Any]] = []

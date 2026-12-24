@@ -127,7 +127,9 @@ def test_db_source_kind_passthrough_and_recipe_hit(db):
     row["keywords"] = ["拖鱼", "侧扫"]
     db.rows = [row]
     svc2 = CodeSearchService()
-    content, match2 = svc2.select_reference("# 侧扫声呐拖鱼 CAD 设计文档\n圆柱耐压段两端截锥")
+    doc = "# 侧扫声呐拖鱼 CAD 设计文档\n圆柱耐压段两端截锥"
+    assert svc2.select_reference(doc)[1] is None  # 不能仅凭标题选定可执行配方
+    content, match2 = svc2.select_reference(doc, device_type="拖鱼")
     assert match2 is not None and match2["kind"] == "recipe"
     assert match2["ref_id"] == "towfish-recipe"
     assert match2["catalog_version"] == "ref-scripts@v2"

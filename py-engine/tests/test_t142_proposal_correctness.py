@@ -40,7 +40,7 @@ def _row(pid, new, round_no, created_at, proposal_id=None):
 def _ir2(derivation="len=100 mm", pid="P-001"):
     return {"design_document": "# 方案", "parameters": [
         {"id": pid, "name": "缆长", "value": 100, "unit": "mm", "source_type": "estimated",
-         "source_ref": "", "derivation": derivation, "confidence": "medium", "trace_id": "t"},
+         "source_ref": "IR1.objectives", "derivation": derivation, "confidence": "medium", "trace_id": "t"},
     ]}
 
 
@@ -99,7 +99,7 @@ def test_case06_apply_only_target_param():
     """width/length 同值：改 LENGTH 参数，width 的 100 不被串改。"""
     ir2 = {"design_document": "# 方案", "parameters": [
         {"id": "LENGTH", "name": "长度", "value": 100, "unit": "mm", "source_type": "estimated",
-         "source_ref": "", "derivation": "width=100; length=100", "confidence": "medium",
+         "source_ref": "IR1.objectives", "derivation": "width=100; length=100", "confidence": "medium",
          "trace_id": "t"},
     ]}
     applied = [{"param_id": "LENGTH", "param_name": "长度", "unit": "mm",
@@ -125,7 +125,7 @@ def test_ambiguous_without_kin_not_inlined():
 def test_forward_update_symbol_sync():
     ir2 = {"design_document": "# 方案", "parameters": [
         {"id": "LENGTH", "name": "长度", "value": 100, "unit": "mm", "source_type": "estimated",
-         "source_ref": "", "derivation": "width=100; length=100", "confidence": "medium",
+         "source_ref": "IR1.objectives", "derivation": "width=100; length=100", "confidence": "medium",
          "trace_id": "t"},
     ]}
     new_ir2 = apply_forward_update(ir2, "LENGTH", 120.0, "任务书修订")

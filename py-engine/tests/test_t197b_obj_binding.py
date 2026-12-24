@@ -104,6 +104,7 @@ class TestAgentRecipeObjBinding:
                             lambda code, time_limit_s=300: {
                                 "ok": True, "error": "", "auto_exported": True,
                                 "step_files": ["/tmp/f.step"], "workdir": Path("/tmp")})
+        monkeypatch.setattr("agents.a3_cad.agent.inspect_step", lambda *a, **kw: {"ok": True})
         monkeypatch.setattr("agents.a3_cad.agent._upload_artifacts",
                             lambda sid, step, script: (dict(STEP_REF), dict(SCRIPT_REF)))
         monkeypatch.setattr("storage.cache.codegen_cache_key", lambda *a, **k: "k")

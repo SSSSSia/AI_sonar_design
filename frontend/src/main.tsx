@@ -23,6 +23,8 @@ dayjs.locale('zh-cn')
 const theme: ThemeConfig = {
   algorithm: antdTheme.defaultAlgorithm,
   token: {
+    // CSS-only 0.01ms transitions can finish before rc-trigger measures the popup.
+    motion: !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
     colorPrimary: '#0e7490',
     colorInfo: '#0e7490',
     colorLink: '#0e7490',

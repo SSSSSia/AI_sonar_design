@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from solver.formulas import _first_number
+from solver import units
 from solver.units import LENGTH_TO_MM as UNIT_TO_MM  # T14.3：长度族因子收口单点维护
 
 
@@ -21,13 +21,12 @@ def length_params_mm(params: list[dict[str, Any]]) -> list[tuple[dict[str, Any],
     """长度类数值参数 → [(param, value_mm)]；非长度单位/非数值/非正值的如实跳过。"""
     out: list[tuple[dict[str, Any], float]] = []
     for p in params:
-        factor = UNIT_TO_MM.get(str(p.get("unit", "")).strip().lower())
-        if factor is None:
-            continue
-        value = _first_number(p.get("value"))
-        if value is None or value <= 0:
-            continue
-        out.append((p, value * factor))
+        try:
+            quantity = units.parameter_quantity(p)
+            if quantity.kind == "length" and quantity.value > 0:
+                out.append((p, units.parameter_value(p, "mm")))
+        except units.UnresolvableQuantity:
+            continue  # 区间或量纲冲突时不猜测与哪个部件对应
     return out
 
 

@@ -1,173 +1,197 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { Alert, Button, Card, Input, Select, Space, Spin, Tag, Typography } from 'antd'
-import * as d3 from 'd3'
-import { getGraph, getNeighborhood, type GraphData } from '../../api/kb'
+import { useEffect, useMemo, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
+import { Alert, App, Button, Card, Empty, Form, Input, Modal, Segmented, Select, Space, Spin, Tag, Typography, Table } from 'antd'
+import { ArrowLeftOutlined, EditOutlined, FullscreenExitOutlined, FullscreenOutlined, ReloadOutlined, UnorderedListOutlined, ApartmentOutlined } from '@ant-design/icons'
+import { GraphCanvas } from './GraphCanvas'
+import { around, color, graphMode, indexGraph, nodeId, relation, title, typeName } from './graphView'
+import './graph.css'
+import { editGraphNode, getGraph, getNeighborhood, type GraphData, type GraphNode } from '../../api/kb'
+import { errText } from '../../api/client'
+import { useAuthStore } from '../../stores/authStore'
+import { SourceDocument } from './SourceDocument'
 
-// 实体类型键 = Neo4j label（与后端图谱写入一致，2026-09-18 实测采样对齐）；图表数据编码色。
-// 浅色底适配（ADR-021）：加深节点色系保证白底可读；SVG 属性不支持 CSS 变量，
-// 此处用与 theme.css 同源的真实色值。
-const TYPE_COLOR: Record<string, string> = {
-  SonarSystem: '#0e7490', DesignCase: '#b45309', DesignConstraint: '#dc2626',
-  DesignParameter: '#d97706', PerformanceIndicator: '#0d9488', Algorithm: '#059669',
-  Component: '#2563eb', StructuralModule: '#7c3aed', CADModelingStandard: '#64748b',
-}
-
-// 图例中文名（审查 P2-9）：保留英文键做匹配，展示层全部中文
-const TYPE_CN: Record<string, string> = {
-  SonarSystem: '声呐系统', DesignCase: '设计案例', DesignConstraint: '设计约束',
-  DesignParameter: '设计参数', PerformanceIndicator: '性能指标', Algorithm: '算法',
-  Component: '部件', StructuralModule: '结构模块', CADModelingStandard: 'CAD 建模标准',
-  Entity: '实体',
-}
-
-function nodeType(n: { label?: string; type?: string }): string {
-  return n.label ?? n.type ?? 'Entity'
-}
-
-interface Node extends d3.SimulationNodeDatum {
-  key: string; label: string; name?: string; type?: string; deprecated?: boolean
-}
-interface Link { source: string | Node; target: string | Node; relation?: string }
-
-/** D3 力导向图谱（全图采样 + 邻域查询）；节点带来源可反跳，deprecated 灰显。 */
+const emptyGraph: GraphData = { nodes:[], edges:[] }
 export function GraphTab() {
-  const [query, setQuery] = useState('')
-  const [depth, setDepth] = useState(2)
-  const [data, setData] = useState<GraphData | null>(null)
-  const [selected, setSelected] = useState<GraphData['nodes'][number] | null>(null)
-  const [loading, setLoading] = useState(false)
-  const svgRef = useRef<SVGSVGElement>(null)
-  const wrapRef = useRef<HTMLDivElement>(null)
-
-  const overview = useQuery({ queryKey: ['kb-graph'], queryFn: () => getGraph(300), refetchInterval: 60_000 })
-  const refetchGraph = () => { void overview.refetch() }
-  const graph = data ?? overview.data
-
-  async function load(g: GraphData) {
-    setData(g)
-    setSelected(null)
-  }
-
-  async function search() {
-    if (!query.trim()) return
-    setLoading(true)
-    try {
-      const sub = await getNeighborhood(query.trim(), depth)
-      await load(sub)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  // D3 force 布局 + 渲染
+  const admin = useAuthStore(s => s.roles.includes('admin'))
+  const { message } = App.useApp()
+  const client = useQueryClient()
+  const location = useLocation()
+  const [params,setParams] = useSearchParams()
+  const key = params.get('node') || ''
+  const label = params.get('label') || ''
+  const q = params.get('q') || ''
+  const depth = [1,2,3].includes(Number(params.get('depth'))) ? Number(params.get('depth')) : 1
+  const [query,setQuery] = useState(q)
+  const [doc,setDoc] = useState('')
+  const [edit,setEdit] = useState<GraphNode | null>(null)
+  const [saving,setSaving] = useState(false)
+  const [fullscreen,setFullscreen] = useState(false)
+  const mode = graphMode(params)
+  const kind = params.get('type') || ''
+  useEffect(() => { setQuery(q) },[q,key])
   useEffect(() => {
-    if (!graph || !svgRef.current || !wrapRef.current) return
-    const width = wrapRef.current.clientWidth
-    const height = 460
-    const nodes: Node[] = graph.nodes.map((n) => ({ ...n }))
-    const links: Link[] = graph.edges
-      .filter((e) => nodes.some((n) => n.key === e.source) && nodes.some((n) => n.key === e.target))
-      .map((e) => ({ source: e.source, target: e.target, relation: e.relation }))
-
-    const svg = d3.select(svgRef.current)
-    svg.selectAll('*').remove()
-    svg.attr('viewBox', `0 0 ${width} ${height}`)
-
-    const sim = d3.forceSimulation<Node>(nodes)
-      .force('link', d3.forceLink<Node, Link>(links).id((d) => d.key).distance(70).strength(0.4))
-      .force('charge', d3.forceManyBody().strength(-160))
-      .force('center', d3.forceCenter(width / 2, height / 2))
-      .force('collide', d3.forceCollide<Node>(16))
-
-    const g = svg.append('g')
-    svg.call(d3.zoom<SVGSVGElement, unknown>().on('zoom', (ev) => g.attr('transform', ev.transform))).on('dblclick.zoom', null)
-
-    const link = g.append('g')
-      .selectAll<SVGLineElement, Link>('line').data(links).join('line')
-      .attr('stroke', 'rgba(100,116,139,.30)').attr('stroke-width', 1)
-
-    const node = g.append('g')
-      .selectAll<SVGGElement, Node>('g').data(nodes).join('g')
-      .attr('cursor', 'pointer')
-      .on('click', (_, d) => setSelected(d))
-
-    node.append('circle')
-      .attr('r', 7)
-      .attr('fill', (d) => (d.deprecated ? '#94a3b8' : TYPE_COLOR[nodeType(d)] ?? '#64748b'))
-      .attr('stroke', '#ffffff').attr('stroke-width', 1.5)
-    node.append('text')
-      .text((d) => (d.name || d.label).slice(0, 10))
-      .attr('x', 0).attr('y', 18)
-      .attr('text-anchor', 'middle')
-      .attr('font-size', 9.5)
-      .attr('fill', '#64748b')
-
-    node.call(d3.drag<SVGGElement, Node>()
-      .on('start', (ev, d) => { if (!ev.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y })
-      .on('drag', (ev, d) => { d.fx = ev.x; d.fy = ev.y })
-      .on('end', (ev, d) => { if (!ev.active) sim.alphaTarget(0); d.fx = null; d.fy = null }))
-
-    sim.on('tick', () => {
-      link.attr('x1', (d) => (d.source as Node).x ?? 0).attr('y1', (d) => (d.source as Node).y ?? 0)
-        .attr('x2', (d) => (d.target as Node).x ?? 0).attr('y2', (d) => (d.target as Node).y ?? 0)
-      node.attr('transform', (d) => `translate(${d.x ?? 0},${d.y ?? 0})`)
-    })
-
-    return () => { sim.stop() }
-  }, [graph])
-
-  const legend = useMemo(() => Object.entries(TYPE_COLOR), [])
-
-  return (
-    <Card
-      title="知识图谱"
-      extra={
-        <Space>
-          <Input size="small" style={{ width: 200 }} placeholder="实体名 / 图键" value={query} onChange={(e) => setQuery(e.target.value)} onPressEnter={search} />
-          <Select size="small" style={{ width: 80 }} value={depth} onChange={setDepth} options={[1, 2, 3].map((d) => ({ value: d, label: `${d} 跳` }))} />
-          <Button size="small" type="primary" loading={loading} onClick={search}>查询子图</Button>
-          <Button size="small" onClick={() => { setData(null); refetchGraph() }}>全图</Button>
-        </Space>
-      }
-      styles={{ body: { padding: 0 } }}
-    >
-      {overview.isError && (
-        <Alert
-          type="error" showIcon style={{ margin: '10px 16px' }}
-          message="图谱数据获取失败"
-          description="数据可能存在，仅知识图谱服务暂时不可达；请稍后重试。"
-          action={<Button size="small" onClick={refetchGraph}>重试</Button>}
-        />
-      )}
-      <div ref={wrapRef} style={{ position: 'relative' }}>
-        <Spin spinning={overview.isLoading || loading} tip="加载图谱…">
-          <div style={{ minHeight: 460 }}>
-            <svg ref={svgRef} style={{ width: '100%', display: 'block', background: '#f8fafc', borderRadius: 8, minHeight: 460 }} />
+    if (!fullscreen || edit || doc) return
+    function exit(ev:KeyboardEvent) { if (ev.key === 'Escape' && !ev.defaultPrevented) setFullscreen(false) }
+    window.addEventListener('keydown',exit)
+    return () => window.removeEventListener('keydown',exit)
+  },[fullscreen,edit,doc])
+  const view = useQuery({
+    queryKey:['kb-graph',key,label,depth,q],
+    queryFn:() => key ? getNeighborhood(key,depth,120,label || undefined) : getGraph(q ? 160 : 1000,q),
+    retry:false, enabled:params.get('tab') === 'graph',
+  })
+  const graph = view.data ?? emptyGraph
+  const index = useMemo(()=>indexGraph(graph),[graph])
+  const options = useMemo(()=>Array.from(new Set(graph.nodes.map(n=>n.label))).map(t=>({
+    value:t,label:typeName(t)+' ('+graph.nodes.filter(n=>n.label===t).length+')',
+  })),[graph])
+  const anchor = index.ids.get(params.get('anchor') || '') ?? (q ? graph.nodes[0] : index.hub)
+  const subset = useMemo(()=>anchor && mode==='focus' ? around(index,anchor) :
+    {nodes:graph.nodes,arcs:index.arcs},[anchor,mode,graph,index])
+  const display = useMemo(()=>{
+    if (!kind) return subset
+    const nodes = subset.nodes.filter(n=>n.label===kind || (mode==='focus' && n===anchor))
+    const ids = new Set(nodes.map(nodeId))
+    return {nodes,arcs:subset.arcs.filter(e=>ids.has(nodeId(e.from)) && ids.has(nodeId(e.to)))}
+  },[kind,mode,subset,anchor])
+  const selected = display.nodes.find(n=>nodeId(n)===params.get('selected'))
+    ?? (anchor && display.nodes.includes(anchor) ? anchor : display.nodes[0])
+  const atCenter = !!key && mode==='all' && !kind && selected===index.hub
+  const linked = selected ? index.byNode.get(nodeId(selected)) ?? [] : []
+  function route(opts:Record<string,string>, replace=false) {
+    const next = new URLSearchParams({ tab:'graph', ...opts })
+    for (const [k,v] of Array.from(next)) if (!v) next.delete(k)
+    if (next.toString()!==params.toString()) setParams(next, { replace, state:location.state })
+  }
+  function update(opts:Record<string,string>, replace=false) {
+    route({...Object.fromEntries(params),...opts}, replace)
+  }
+  function pick(n:GraphNode) {
+    const outside = !display.nodes.some(d => nodeId(d)===nodeId(n))
+    update({selected:nodeId(n),...(outside ? {anchor:nodeId(n),type:''} : {})},true)
+  }
+  function focus(n:GraphNode, hops = 1) {
+    const next={ node:n.key,label:n.label,depth:String(hops) }
+    if (key === n.key && n.label === label && hops===depth && mode==='all' && !kind) {
+      pick(n)
+      return
+    }
+    route(next)
+  }
+  function changeMode(view:string) {
+    update({view, anchor:view==='focus' && selected ? nodeId(selected) : '',type:''})
+  }
+  async function save(values:{ name:string; description?:string }) {
+    if (!edit || saving) return
+    setSaving(true)
+    try {
+      const r = await editGraphNode(edit.key,{label:edit.label, revision:edit.revision ?? 0,
+        name:values.name.trim(),description:(values.description || '').trim()})
+      setEdit(null)
+      if (q && title(r.node)!==title(edit)) focus(r.node)
+      else pick(r.node)
+      await Promise.all(['kb-graph','kb-search'].map(k => client.invalidateQueries({queryKey:[k],refetchType:k==='kb-search'?'none':'active'})))
+      if (!r.embedded || !r.invalidated) message.warning('节点已保存。' + (!r.embedded ? '向量待更新。' : '') + (!r.invalidated ? '检索缓存未清理。' : ''))
+      else message.success('节点已更新')
+    } catch (e) { message.error(errText(e)) }
+    finally {setSaving(false)}
+  }
+  return <Card className={'kg-panel'+(fullscreen ? ' kg-full' : '')} size="small" styles={{body:{padding:0}}}>
+    <div className="kg-bar">
+      {(key || q) && <Button title="清除定位与筛选，返回全图" icon={<ArrowLeftOutlined/>} onClick={()=>route({})}>返回全图</Button>}
+      <Input.Search value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索全库节点名称或键"
+        aria-label="搜索全库节点" allowClear onSearch={text => {
+          const term=text.trim()
+          if (term && term===q) {changeMode('list');void view.refetch()}
+          else route(term ? {q:term} : {})
+        }} className="kg-search" />
+      <Segmented value={mode} onChange={changeMode} options={[
+        {value:'all',label:key?'邻域图':q?'结果图':'全图',icon:<ApartmentOutlined/>},
+        {value:'focus',label:'聚焦'},
+        {value:'list',label:'列表',icon:<UnorderedListOutlined/>},
+      ]}/>
+      {key && <Select aria-label="探索深度" value={depth} options={[1,2,3].map(d=>({label:d+' 跳邻域',value:d}))}
+        onChange={d => route({node:key,label,depth:String(d)})}/>}
+      <Select aria-label="筛选节点类型" placeholder="全部类型" allowClear options={options} value={kind || undefined}
+        style={{minWidth:122}} onChange={v=>update({type:v || '',selected:''})}/>
+      <Space style={{marginLeft:'auto'}} size={4}>
+        <Button type="text" title="刷新" aria-label="刷新" icon={<ReloadOutlined/>} loading={view.isFetching} onClick={() => void view.refetch()}/>
+        <Button type="text" title={fullscreen?'退出全屏':'全屏查看'} aria-label={fullscreen?'退出全屏':'全屏查看'}
+          icon={fullscreen?<FullscreenExitOutlined/>:<FullscreenOutlined/>} onClick={()=>setFullscreen(f=>!f)}/>
+      </Space>
+    </div>
+    {view.isError && <Alert type="error" showIcon message="图谱读取失败" description={errText(view.error)} />}
+    <Spin spinning={view.isFetching}>
+      {selected ? <div className="kg-body">
+        <section className="kg-main">
+          <div className="kg-scope">
+            <b>{mode==='focus' ? '聚焦 '+title(anchor!) : key ? title(graph.center || selected)+' 的邻域' : q ? '匹配结果' : '全图概览'}</b>
+            <span>{display.nodes.length} 个节点　{display.arcs.length} 条关系</span>
+            {graph.truncated ? <span>仅显示部分数据，可按名称搜索全库</span> :
+              (kind || mode === 'focus') && <span>筛选前共 {graph.nodes.length} 个节点</span>}
           </div>
-        </Spin>
-        <div style={{ position: 'absolute', left: 10, bottom: 8, display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: 10.5, color: '#475569', background: 'rgba(255,255,255,.92)', border: '1px solid var(--border)', padding: '3px 8px', borderRadius: 6 }}>
-          {legend.map(([t, c]) => <span key={t}><span style={{ display: 'inline-block', width: 9, height: 9, borderRadius: 5, background: c, marginRight: 3 }} />{TYPE_CN[t] ?? t}</span>)}
-        </div>
-        {overview.data?.truncated && <div style={{ position: 'absolute', right: 10, top: 8 }}><Tag>已采样 {graph?.nodes.length}/全量</Tag></div>}
-      </div>
-      <div style={{ padding: '10px 16px', borderTop: '1px solid var(--hairline)', minHeight: 64 }}>
-        {selected ? (
-          <div style={{ fontSize: 12.5 }}>
-            <b>{selected.name || selected.label}</b>{' '}
-            <Tag style={{ marginInlineEnd: 6 }}>{nodeType(selected)}</Tag>
-            {selected.deprecated && <Tag color="default">deprecated</Tag>}
-            <div style={{ color: 'var(--text-2)', marginTop: 4 }}>
-              来源：{selected.source_doc ? <a>{selected.source_doc}</a> : '—'}
-              {selected.source_session ? <> · 会话 <a>{selected.source_session.slice(0, 12)}…</a></> : null}
-            </div>
+          {mode==='list' ? <Table<GraphNode> size="small" className="kg-table" rowKey={nodeId}
+            rowClassName={n=>n===selected?'is-current':''} dataSource={display.nodes} pagination={{pageSize:9,showSizeChanger:false}}
+            columns={[
+              {title:'名称',render:(_,n)=><button className="kg-link" onClick={()=>pick(n)}>{title(n)}{n.deprecated && ' · 已停用'}</button>},
+              {title:'类型',width:112,render:(_,n)=><span><span style={{color:color(n)}}>● </span>{typeName(n.label)}</span>},
+              {title:'关联',width:78,render:(_,n)=>index.degree(n),sorter:(a,b)=>index.degree(a)-index.degree(b)},
+              {title:'',width:62,render:(_,n)=><Button type="link" size="small" onClick={()=>focus(n)}>展开</Button>},
+            ]} scroll={{x:400}}/> :
+            <GraphCanvas data={display} anchor={mode==='focus' ? nodeId(anchor!) : key && depth===1 && !kind && graph.center ? nodeId(graph.center) : ''} selected={nodeId(selected)} pick={pick} expand={focus} />}
+          {mode!=='list' && <div className="kg-key">
+            {Array.from(new Set(display.nodes.map(n=>n.label))).map(t=>
+              <span key={t}><i style={{background:color(display.nodes.find(n=>n.label===t)!)}}/>{typeName(t)}</span>)}
+            {kind && mode==='focus' && <span>保留中心节点</span>}
+          </div>}
+        </section>
+        <aside className="kg-details" key={nodeId(selected)} aria-label="节点详情">
+          <div className="kg-row">
+            <Tag color={color(selected)}>{typeName(selected.label)}</Tag>{selected.deprecated && <Tag>已停用</Tag>}
+            {admin && !selected.deprecated && <Button size="small" icon={<EditOutlined/>} onClick={()=>setEdit(selected)}>编辑节点</Button>}
           </div>
-        ) : (
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            点击节点查看来源（文档 / 会话可反跳）；拖拽节点、滚轮缩放。图谱服务不可达时此页如实报错。
-          </Typography.Text>
-        )}
-      </div>
-    </Card>
-  )
+          <h3>{title(selected)}</h3>
+          <Typography.Paragraph ellipsis={{rows:4,expandable:true,symbol:'展开说明'}}>{selected.description || '暂无节点说明'}</Typography.Paragraph>
+          <Space wrap size={6}>
+            <Button type="primary" size="small" disabled={atCenter && depth===3}
+              onClick={()=>focus(selected,atCenter ? depth+1 : 1)}>
+              {atCenter ? depth===3 ? '已展开 3 跳' : '展开至 '+(depth+1)+' 跳' : '展开邻域'}
+            </Button>
+            {mode==='focus' && anchor!==selected && <Button size="small" onClick={()=>changeMode('focus')}>设为中心</Button>}
+            {selected.source_doc && <Button size="small" onClick={()=>setDoc(selected.source_doc!)}>查看来源文档</Button>}
+            {selected.source_session && <Link to={'/sessions/'+encodeURIComponent(selected.source_session)+'/overview'} state={{from:location.pathname+location.search}}>回到来源会话</Link>}
+          </Space>
+          <details className="kg-attrs">
+            <summary>节点属性与修订信息</summary>
+            <p>节点键　{selected.key}</p>
+            <p>类型　{selected.label}</p>
+            {[selected.expression,selected.params_json,selected.context].filter(Boolean).map((t,i)=><p key={i}>{t}</p>)}
+            {selected.edited_at && <p>修订 {selected.revision} · 原名 {selected.original_name}</p>}
+          </details>
+          <h4>载入范围内的关联 <span>{linked.length}</span></h4>
+          {!linked.length && <Typography.Text type="secondary">当前范围暂无关系，可展开邻域查看。</Typography.Text>}
+          {linked.map((e,i)=>{
+            const out=e.from===selected
+            const other=out ? e.to : e.from
+            return <button key={i} className="kg-link kg-edge" onClick={()=>pick(other)} title={[e.raw,e.description].filter(Boolean).join(' · ')}>
+              <span>{out ? '→' : '←'} {relation(e.raw)}</span><b>{title(other)} <small>{typeName(other.label)}{other.deprecated && ' · 已停用'}</small></b>
+            </button>
+          })}
+        </aside>
+      </div> : <div style={{minHeight:320,padding:36}}>{!view.isFetching && !view.isError && <>
+        <Empty description={kind?'当前视图没有该类型，可清除筛选。':q || key?'未找到节点，请尝试其他名称。':'暂无节点，先确认抽取结果并构建索引。'}/>
+        <div style={{textAlign:'center'}}><Button onClick={()=>kind?update({type:''}):route({})}>返回未筛选视图</Button></div>
+      </>}</div>}
+    </Spin>
+    {doc && <SourceDocument id={doc} onClose={()=>setDoc('')} />}
+    {edit && <Modal open title="编辑图谱节点" confirmLoading={saving} closable={!saving} maskClosable={!saving}
+      onCancel={()=>!saving && setEdit(null)} okText="保存修改" okButtonProps={{ htmlType:'submit',form:'node-edit' }}>
+      <Form id="node-edit" layout="vertical" initialValues={edit} onFinish={save}>
+        <Typography.Paragraph type="secondary">{typeName(edit.label)} · {edit.key}　保留节点键、关系和来源，保存后更新检索向量。</Typography.Paragraph>
+        <Form.Item name="name" label="显示名称" rules={[{required:true,whitespace:true,max:128}]}><Input maxLength={128}/></Form.Item>
+        <Form.Item name="description" label="说明" rules={[{max:4000}]}><Input.TextArea autoSize={{minRows:4,maxRows:12}} maxLength={4000} showCount /></Form.Item>
+      </Form>
+    </Modal>}
+  </Card>
 }

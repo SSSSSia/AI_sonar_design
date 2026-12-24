@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from datetime import timedelta
 from typing import Any, Optional
@@ -270,7 +271,7 @@ def finalize_tune(tune_id: str, body: FinalizeBody | None = None,
     note = body.note if body else None
     row = tune_store.update_tune_status(tune_id, "finalized", note=note)
     _notify_cad(tune, "finalized")
-    return row
+    return _after_tune(tune, row)
 
 
 @router.post("/tune/{tune_id}/close")
@@ -281,7 +282,40 @@ def close_tune(tune_id: str, user: str = Depends(require_writer)) -> dict[str, A
         raise HTTPException(status_code=409, detail=f"微调会话当前为 {tune['status']}，不可放弃")
     row = tune_store.update_tune_status(tune_id, "abandoned")
     _notify_cad(tune, "closed")
+    return _after_tune(tune, row)
+
+
+def _after_tune(tune: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """微调状态已经落库。只有报告缺失/失效时才需要重派校验，失败可单独重试。"""
+    sid = str(tune["design_session_id"])
+    try:
+        if ir_store.get_latest_snapshot(sid, "IR4") is None:
+            return {**row, **_start_revalidation(sid)}
+    except Exception:
+        logger.warning("微调已结束，自动复验未派发 session=%s", sid, exc_info=True)
+        return {**row, "redispatched": False, "note": "微调已结束，请检查会话状态并重新校验"}
     return row
+
+
+@router.post("/sessions/{sid}/revalidate")
+def revalidate(sid: str, user: str = Depends(require_writer)) -> dict[str, Any]:
+    return _start_revalidation(sid)
+
+
+def _start_revalidation(sid: str) -> dict[str, Any]:
+    session = _session_or_404(sid)
+    if session["pipeline_status"] != "paused" or session["current_stage"] != "gate2":
+        raise HTTPException(status_code=409, detail="仅审阅关②暂停时可重新校验")
+    if tune_store.get_active_tune_session(sid):
+        raise HTTPException(status_code=409, detail="请先结束 CAD 微调")
+    if not ir_store.claim_revalidation(sid):
+        raise HTTPException(status_code=409, detail="当前报告仍有效、校验已开始，或方案和模型不完整")
+    try:
+        _redispatch_a4(sid)
+    except Exception as exc:
+        ir_store.update_stage(sid, "gate2")
+        raise HTTPException(status_code=503, detail="重新校验派发失败，请稍后重试") from exc
+    return {"redispatched": True, "note": "已提交重新校验，完成后回到审阅关②"}
 
 
 def _notify_cad(tune: dict[str, Any], state: str) -> None:
@@ -339,8 +373,6 @@ def confirm_param_proposals(sid: str, body: ConfirmProposalsBody,
 
     winners, superseded_rows = merge_by_param(rows)
     superseded_ids = [str(r["id"]) for r in superseded_rows]
-    if superseded_ids:
-        proposal_store.mark(superseded_ids, "superseded", user)
     rows = winners
 
     session = _session_or_404(sid)
@@ -353,10 +385,17 @@ def confirm_param_proposals(sid: str, body: ConfirmProposalsBody,
     ir2 = ir_store.get_latest_snapshot(sid, "IR2")
     if ir2 is None:
         raise HTTPException(status_code=404, detail="IR2 快照缺失，无法回写")
+    from solver.parameter_policy import execution_rows
+    eligible = {p["id"] for p in execution_rows(ir2.get("parameters", []))}
+    if any(r["param_id"] not in eligible for r in rows):
+        raise HTTPException(status_code=409, detail="提案对应的参数已失效或待确认，请先核对当前方案。")
     round_no = max(int(r["round_no"]) for r in rows)  # 修订段标注最新轮次
-    new_ir2 = apply_proposals(ir2, rows, round_no)
-    cascaded = cascade_dependents(new_ir2, [str(r["param_id"]) for r in rows],
-                                  f"微调 r{round_no} 回写")  # T14.7 依赖重算
+    try:
+        new_ir2 = apply_proposals(ir2, rows, round_no)
+        cascaded = cascade_dependents(new_ir2, [str(r["param_id"]) for r in rows],
+                                      f"微调 r{round_no} 回写")  # T14.7 依赖重算
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"回写失败：{exc}") from exc
     from ir_contract import validate_ir
 
     try:
@@ -366,6 +405,8 @@ def confirm_param_proposals(sid: str, body: ConfirmProposalsBody,
 
     ir2_version = ir_store.save_snapshot(sid, "IR2", new_ir2, created_by="e1_tune")
     invalidated = ir_store.mark_invalidated(sid, ["IR4", "IR5"])
+    if superseded_ids:
+        proposal_store.mark(superseded_ids, "superseded", user)
     applied_ids = [str(r["id"]) for r in rows]
     proposal_store.mark(applied_ids, "applied", user, applied_ir2_version=ir2_version)
     # T12.2：反向确认也计入传播链（origin=reverse_confirm，depth 顺延，不设上限检查——
@@ -455,7 +496,7 @@ def update_parameter(sid: str, pid: str, body: ParamUpdateBody,
             detail=f"会话状态为 {session.get('pipeline_status')}@{session.get('current_stage')}："
                    "正向参数更新仅可在审阅关②暂停态发起（gate1 前改需求走 IR1 修订，"
                    "已完成会话走审阅关驳回返工）")
-    if body.value <= 0:
+    if not math.isfinite(body.value) or body.value <= 0:
         raise HTTPException(status_code=400, detail="参数值必须为正数")
 
     ir2 = ir_store.get_latest_snapshot(sid, "IR2")
@@ -465,14 +506,22 @@ def update_parameter(sid: str, pid: str, body: ParamUpdateBody,
     if param is None:
         raise HTTPException(status_code=404, detail=f"参数不存在: {pid}")
 
+    from solver.parameter_policy import state
+    if state(param) not in ("explicit", "confirmed"):
+        raise HTTPException(status_code=409, detail="仅可修改已确认的输入值。请先回到方案审阅，确认取值并重算。")
     try:
         depth = param_update_store.next_depth_or_raise(sid)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    old_value = param.get("value")
-    new_ir2 = apply_forward_update(ir2, pid, body.value, body.reason)
-    cascaded = cascade_dependents(new_ir2, [str(pid)], f"E1 正向更新（{pid}）")  # T14.7 依赖重算
+    from solver import units
+    try:
+        old = units.parameter_quantity(param)
+        old_value = old.value
+        new_ir2 = apply_forward_update(ir2, pid, body.value, body.reason)
+        cascaded = cascade_dependents(new_ir2, [str(pid)], f"E1 正向更新（{pid}）")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"参数更新失败：{exc}") from exc
     from ir_contract import validate_ir
 
     try:
@@ -484,7 +533,7 @@ def update_parameter(sid: str, pid: str, body: ParamUpdateBody,
     invalidated = ir_store.mark_invalidated(sid, ["IR3", "IR4", "IR5"])
     param_update_store.record(sid, pid,
                               float(old_value) if isinstance(old_value, (int, float)) else None,
-                              float(body.value), str(param.get("unit") or ""), body.reason,
+                              float(body.value), old.unit or str(param.get("unit") or ""), body.reason,
                               depth, ir2_version, user)
     try:
         from worker.tasks import a3_task

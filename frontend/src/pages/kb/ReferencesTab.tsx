@@ -1,6 +1,9 @@
+import { useLocation, useSearchParams } from 'react-router-dom'
+import { useAuthStore } from '../../stores/authStore'
+import { ConfirmSwitch } from './ConfirmSwitch'
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Button, Card, Empty, Image, Input, Modal, Popconfirm, Select, Space, Spin, Switch, Table, Tag, Tooltip, Upload } from 'antd'
+import { App, Button, Card, Empty, Image, Input, Modal, Popconfirm, Select, Space, Spin, Table, Tag, Tooltip, Upload } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
   confirmRefScript, depositFromRecord, getRefContent, getRefViewsUrl, importRefCatalog,
@@ -15,6 +18,10 @@ import { formatRefScope, importReportText, latestVersionIds, refSourceLabel, ref
  * 状态机 pending→confirm→active（单活互斥）；无删除（回退不删历史版本）。写权限服务端 admin 门禁。 */
 export function ReferencesTab() {
   const { message } = App.useApp()
+  const admin = useAuthStore(s => s.roles.includes('admin'))
+  const [params, setParams] = useSearchParams()
+  const location = useLocation()
+  const ref = params.get('ref')
   const queryClient = useQueryClient()
   const [uploadOpen, setUploadOpen] = useState(false)
   const [importing, setImporting] = useState(false)
@@ -220,12 +227,9 @@ export function ReferencesTab() {
     {
       title: '启用', key: 'switch', width: 70,
       render: (_, r) => (
-        <Switch
-          size="small"
-          checked={r.status === 'active'}
-          disabled={r.status === 'pending'}
-          onChange={(on) => void patch(r, { status: on ? 'active' : 'disabled' })}
-        />
+        <ConfirmSwitch name={r.ref_id + ' v' + r.version} checked={r.status === 'active'}
+          disabled={!admin || r.status === 'pending'} description="修改将影响后续 CAD 生成可检索的模板。"
+          onConfirm={on => patch(r, { status: on ? 'active' : 'disabled' })} />
       ),
     },
     {
@@ -233,7 +237,7 @@ export function ReferencesTab() {
       render: (_, r) => (
         <Space size={0}>
           <Button size="small" type="text" onClick={() => void openView(r)}>查看</Button>
-          {r.status === 'pending' && (
+          {admin && r.status === 'pending' && (
             <Popconfirm
               title={`确认激活 ${r.ref_id} v${r.version}？`}
               description="激活后该版本参与检索；同范例旧版本将自动停用。"
@@ -249,24 +253,30 @@ export function ReferencesTab() {
 
   return (
     <Card
-      title="参考代码范例库"
+      title="CAD 模板版本"
       extra={
-        <Space>
+        <Space wrap>
           <Button size="small" onClick={() => { setImageOpen(true); setImageResult(null); setImageFile(null); setImagePreview(null) }}>
             图片检索
           </Button>
-          <Button size="small" onClick={() => void openDeposit()}>批准沉淀</Button>
+          {admin && <><Button size="small" onClick={() => void openDeposit()}>批准沉淀</Button>
           <Popconfirm title="从当前文件源（catalog.yaml）幂等导入？" description="内容一致→跳过；变更→新版本（待确认）；不自动激活。"
             onConfirm={() => void importCatalog()}>
             <Button size="small" loading={importing}>导入文件源</Button>
           </Popconfirm>
-          <Button type="primary" size="small" onClick={() => setUploadOpen(true)}>上传登记</Button>
+          <Button type="primary" size="small" onClick={() => setUploadOpen(true)}>上传登记</Button></>}
         </Space>
       }
       styles={{ body: { padding: 0 } }}
     >
+      <div style={{ padding: 16, color: 'var(--text-2)' }}>
+        配方直接绑定尺寸并生成模型，脚本仅作为模型生成代码的参考。在会话的「方案与审阅」中选择本次建模策略。
+        <br />这里管理数据库版本。使用本地目录时，以会话预检列出的可用模板为准。
+        {ref && <p>当前筛选 <Tag closable onClose={() => setParams({ tab: 'references' }, {state:location.state})}>{ref}</Tag></p>}
+      </div>
       <Table
-        rowKey="id" size="small" dataSource={rows} columns={columns}
+        scroll={{ x: 1080 }}
+        rowKey="id" size="small" dataSource={ref ? rows.filter(r => r.ref_id === ref) : rows} columns={columns}
         loading={rowsQuery.isLoading} pagination={{ pageSize: 15 }}
         locale={{ emptyText: <QueryEmpty query={rowsQuery} subject="范例登记" emptyText="暂无范例登记——可从文件源导入或上传登记（登记为 pending，确认后参与检索）" /> }}
       />
@@ -358,9 +368,10 @@ export function ReferencesTab() {
           )}
         </Upload.Dragger>
         <div style={{ marginTop: 10 }}>
-          <Button type="primary" size="small" loading={imageSearching} disabled={!imageFile} onClick={() => void runImageSearch()}>
-            检索
-          </Button>
+          <Popconfirm title="使用图片检索模板？" description="图片将发送给视觉模型，可能产生调用费用。"
+            disabled={!imageFile || imageSearching} okText="开始检索" cancelText="取消" onConfirm={runImageSearch}>
+            <Button type="primary" size="small" loading={imageSearching} disabled={!imageFile}>检索</Button>
+          </Popconfirm>
         </div>
         {imageResult && (
           <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>

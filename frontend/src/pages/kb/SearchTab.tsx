@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
+import { SourceDocument } from './SourceDocument'
 import { useQuery } from '@tanstack/react-query'
 import { Alert, Button, Card, Empty, Input, Select, Space, Tag, Typography } from 'antd'
 import { errText } from '../../api/client'
@@ -8,7 +10,7 @@ import { formatPaths, isGraphEntity } from './refSearchView'
 /**
  * U3.10 知识检索 Tab：包装三级降级检索（POST /api/v1/kb/search）。
  * 命中层级与降级轨迹如实展示（A-14/A-16）；分数仅向量级真实存在（余弦相似度/重排序分），
- * 非向量级聚合呈现且不带分数。范围可选库（多选）或全部（含未归库文档不参与检索）。
+ * SDK 返回的索引原文不带分数，不能按数据库文档打开。范围可选库（多选）或全部（含仅已归库资料）。
  */
 
 const LEVEL_LABEL: Record<string, { text: string; color: string }> = {
@@ -26,9 +28,13 @@ const LEVEL_LABEL: Record<string, { text: string; color: string }> = {
   unavailable: { text: 'unavailable · 范围内无可检索知识', color: 'red' },
 }
 
-function HitCard({ hit }: { hit: KbSearchHit }) {
+function HitCard({ hit, level }: { hit: KbSearchHit; level: string }) {
+  const location = useLocation()
+  const [showDoc, setShowDoc] = useState(false)
   const pathsText = formatPaths(hit.paths)
   const graphEntity = isGraphEntity(hit.kind)
+  // SDK 的 doc_id 是索引标题。仅凭段落名无法区分数据库文档与 SDK 命中。
+  const indexed = (level === 'local' || level === 'basic') && /^text-unit-\d+$/.test(hit.location)
   return (
     <div
       style={{
@@ -43,7 +49,7 @@ function HitCard({ hit }: { hit: KbSearchHit }) {
             {hit.score.toFixed(3)}
           </span>
         ) : (
-          <Tag style={{ fontSize: 11 }}>聚合</Tag>
+          <Tag style={{ fontSize: 11 }}>{indexed ? '索引原文' : '聚合'}</Tag>
         )}
         {graphEntity && <Tag color="purple" style={{ fontSize: 11 }}>图谱实体</Tag>}
         {pathsText && (
@@ -51,7 +57,11 @@ function HitCard({ hit }: { hit: KbSearchHit }) {
             {pathsText}
           </span>
         )}
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>{hit.doc_name || '未知来源'}</Typography.Text>
+        {!indexed && hit.doc_id && !['?', 'kb-graph', 'knowledge-base'].includes(hit.doc_id)
+          ? <><Button size="small" type="link" onClick={() => setShowDoc(true)}>{hit.doc_name}</Button>
+              {showDoc && <SourceDocument id={hit.doc_id} location={graphEntity ? undefined : hit.location} onClose={() => setShowDoc(false)} />}</>
+          : <Typography.Text type="secondary">{(indexed ? hit.doc_id : hit.doc_name) || '未知来源'}</Typography.Text>}
+        {graphEntity && hit.key && <Link state={location.state} to={'/kb?' + new URLSearchParams({ tab: 'graph', node: hit.key, label: hit.label || '' })}>查看关联图</Link>}
         {hit.location && <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{hit.location}</span>}
       </div>
       <div
@@ -68,11 +78,25 @@ function HitCard({ hit }: { hit: KbSearchHit }) {
 }
 
 export function SearchTab() {
-  const [query, setQuery] = useState('')
-  const [scope, setScope] = useState<string[]>([])
+  const [params] = useSearchParams()
+  return <Search key={params.toString()} initial={params.get('q') || ''} base={params.get('base')} />
+}
+
+function Search({ initial, base }: { initial: string; base: string | null }) {
+  const [query, setQuery] = useState(initial)
+  const [scope, setScope] = useState<string[]>(base ? [base] : [])
   const [submitted, setSubmitted] = useState<{ q: string; kbIds: string[] | null } | null>(null)
 
   const bases = useQuery({ queryKey: ['kb-bases'], queryFn: listBases })
+
+  function submit() {
+    const q = query.trim()
+    if (!q || !bases.data?.bases.length) return
+    const kbIds = scope.length ? scope : bases.data.bases.map(b => b.id)
+    if (submitted?.q === q && JSON.stringify(submitted.kbIds) === JSON.stringify(kbIds)) {
+      void search.refetch()
+    } else setSubmitted({ q, kbIds })
+  }
 
   const search = useQuery({
     queryKey: ['kb-search', submitted?.q, submitted?.kbIds],
@@ -90,15 +114,15 @@ export function SearchTab() {
         <Input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          onPressEnter={() => query.trim() && setSubmitted({ q: query.trim(), kbIds: scope.length ? scope : null })}
+          onPressEnter={submit}
           placeholder="自然语言检索，如：拖曳线列阵 阵元间距 与 波束成形频率上限 的关系"
           allowClear
         />
         <Button
           type="primary"
           loading={search.isFetching}
-          disabled={!query.trim()}
-          onClick={() => setSubmitted({ q: query.trim(), kbIds: scope.length ? scope : null })}
+          disabled={!query.trim() || !bases.data?.bases.length}
+          onClick={submit}
         >
           检索
         </Button>
@@ -109,7 +133,7 @@ export function SearchTab() {
           mode="multiple"
           allowClear
           style={{ minWidth: 260 }}
-          placeholder="全部知识库（未归库文档不参与检索）"
+          placeholder="全部知识库（仅已归库资料）"
           value={scope}
           onChange={setScope}
           loading={bases.isLoading}
@@ -117,6 +141,8 @@ export function SearchTab() {
         />
       </div>
 
+      {bases.isError && <Alert type="error" message="无法读取知识库" action={<Button onClick={() => void bases.refetch()}>重试</Button>} />}
+      {bases.data?.bases.length === 0 && <Alert type="info" message="请先创建知识库并添加资料" />}
       {search.isError && (
         <Alert type="error" showIcon style={{ marginTop: 12 }} message="检索失败" description={errText(search.error, 200)} />
       )}
@@ -127,7 +153,7 @@ export function SearchTab() {
             <Tag color={level!.color}>{level!.text}</Tag>
             {result.degraded_from.length > 0 && (
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                降级轨迹：{result.degraded_from.join(' → ')}（A-14 如实交代）
+                降级轨迹：{result.degraded_from.join(' → ')}
               </Typography.Text>
             )}
             <span style={{ flex: 1 }} />
@@ -135,14 +161,14 @@ export function SearchTab() {
           </div>
           <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
             {result.hits.length === 0 ? (
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="范围内无可检索知识（如实呈现）" />
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="范围内无可检索知识" />
             ) : (
-              result.hits.map((h, i) => <HitCard key={i} hit={h} />)
+              result.hits.map((h, i) => <HitCard key={i} hit={h} level={result.level} />)
             )}
           </div>
           {result.level === 'text' && (
             <Typography.Text type="secondary" style={{ fontSize: 11, display: 'block', marginTop: 10 }}>
-              当前命中为文本级（关键词）；向量/图谱层不可用或未启用时如实降级，分数一栏不造值。
+              当前命中为文本级（关键词）；当前层级未提供逐块分数。
             </Typography.Text>
           )}
         </div>

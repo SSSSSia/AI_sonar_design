@@ -1,3 +1,4 @@
+import type { MemoryKey, DesignConditions, ConditionKey } from './designMemory'
 import { get, post } from './client'
 
 /** IR 快照接口（contracts/ir/*.schema.json 对齐）。content 为 JSON 字符串，用 parseIr 解。 */
@@ -32,11 +33,29 @@ export interface KbSelection {
   /** auto 模式全部零命中时回退全部库（如实标注，A-16） */
   fallback_all?: boolean
 }
+export type RetrievalStatus = 'document' | 'graph_only' | 'summary_only' | 'empty' | 'error'
+export interface RetrievalTraceItem {
+  query: string
+  status: RetrievalStatus
+  decision: 'candidate' | 'review'
+  stop_reason: 'document_found' | 'no_new_evidence' | 'round_limit' | 'budget_limit' | 'unavailable'
+  /** 从零开始，索引本次快照实际保留的 retrieved_context。 */
+  evidence_indices: number[]
+  attempts: {
+    query: string
+    level: string
+    status: RetrievalStatus
+    elapsed_ms: number
+    document_count: number
+    graph_count: number
+  }[]
+}
 export interface Ir1 {
   objectives: { dimension: string; value: unknown; explicit: boolean }[]
   missing_items: string[]
   sub_queries: string[]
   retrieved_context: KnowledgeRef[]
+  retrieval_trace?: RetrievalTraceItem[]
 
   /** 知识库选择留痕（PHASE-006 D6-3/D6-7；旧快照无此字段） */
   kb_selection?: KbSelection
@@ -45,6 +64,7 @@ export interface Ir1 {
 // ---- IR2 ----
 export type SourceType = 'formula' | 'case' | 'standard' | 'estimated' | 'retrieved'
 export interface Ir2Param {
+  usage_state?: 'missing' | 'reference' | 'inferred' | 'estimate' | 'blocked' | 'explicit' | 'confirmed' | 'formula' | 'standard'
   id: string
   name: string
   value: unknown
@@ -55,7 +75,48 @@ export interface Ir2Param {
   confidence: 'high' | 'medium'
   trace_id: string
 }
+export interface ParameterReview {
+  is_formula_input?: boolean
+  name: string
+  reason: 'conflict' | 'unverified'
+  candidates: {name: string; value: string; unit: string; source_ref: string; quote: string}[]
+}
+export interface MemoryReviewItem {
+  id: string
+  key: MemoryKey
+  conditions?: DesignConditions
+  scope_check?: {
+    state: 'matched' | 'unknown' | 'changed'
+    observed: DesignConditions
+    changed: ConditionKey[]
+    missing: ConditionKey[]
+  }
+  name: string
+  value: string
+  unit: string
+  source_session_id: string
+  source_ir2_version: number
+  status: 'current' | 'matches' | 'different' | 'pending' | 'suggest'
+  current?: { name: string; value: string; unit: string; source_ref: string }
+}
 export interface Ir2 {
+  task_memory?: {
+    context_gaps?: { component: string; fields: string[] }[]
+    notes: { topic: string; quote: string; source_ref: string; start: number }[]
+  }
+  memory_review?: MemoryReviewItem[]
+  context_usage?: {
+    budget_chars: number
+    used_chars: number
+    entries: {
+      index: number
+      kind: 'document' | 'graph' | 'summary'
+      source_chars: number
+      sent_chars: number
+      truncated_at_source: boolean
+    }[]
+  }
+  parameter_reviews?: ParameterReview[]
   design_document: string
   /** 设备类型（T19.3，ADR-019 决策 2）：A1 初判/A2 权威继承；未识别省略（旧快照无字段） */
   device_type?: string
@@ -91,12 +152,12 @@ export interface Ir3ReferenceUsed {
   file?: string
   sha256?: string
   catalog_version?: string
-  match_grade?: 'type_matched' | 'weak_keyword'
+  match_grade?: 'exact_type' | 'manual' | 'type_matched' | 'weak_keyword'
   score?: number
-  generation_source?: 'fresh_llm' | 'cache_hit'
+  generation_source?: 'deterministic_recipe' | 'fresh_llm' | 'cache_hit'
   prompt_version?: string
   rules_version?: string
-  reason?: 'no_catalog' | 'no_match' | 'weak_filtered' | 'read_failed'
+  reason?: 'db_unavailable' | 'manual_none' | 'no_catalog' | 'no_match' | 'weak_filtered' | 'read_failed'
 }
 /** T18.2/T18.6：视觉校验旁路判词（ADR-017，加法演进旧快照无此字段）；warning 级参考信号非判分依据 */
 export interface Ir3VisionCheck {
@@ -268,6 +329,14 @@ export function parseIr<T>(env: IrEnvelope | undefined | null): T | null {
   return (env.content as T) ?? null
 }
 
+/** 版本列表按版本降序，尚未生成时返回空数组。头版本失效后不能回退至旧版。 */
+export async function getIrHead(sid: string, type: IrEnvelope['ir_type']) {
+  const [head] = await get<Pick<IrEnvelope, 'version' | 'invalidated'>[]>(
+    `/workflow/sessions/${sid}/irs/${type}/versions`,
+  )
+  return head && !head.invalidated ? head : null
+}
+
 export function getIr(sid: string, type: 'IR0' | 'IR1' | 'IR2' | 'IR3' | 'IR4' | 'IR5') {
   return get<IrEnvelope>(`/workflow/sessions/${sid}/irs/${type}`)
 }
@@ -283,6 +352,8 @@ export function getTrace(traceId: string) {
 
 /** IR1 人工核对修订（T12.3，P2-10）：追加 IR1 新版本并重跑 A2（局部回环）。 */
 export function reviseIr1(sid: string, body: {
+  expected_ir1_version: number
+  expected_ir2_version: number
   objectives: { dimension: string; value: unknown; explicit?: boolean }[]
   missing_items: string[]
   reason?: string

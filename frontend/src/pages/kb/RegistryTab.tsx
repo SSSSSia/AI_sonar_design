@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { ConfirmSwitch } from './ConfirmSwitch'
+import { useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Alert, Button, Card, Input, Modal, Popconfirm, Select, Space, Switch, Table, Tag, Tooltip, Upload } from 'antd'
+import { App, Alert, Button, Card, Input, Modal, Popconfirm, Select, Space, Table, Tag, Tooltip, Upload } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import {
   createRegistryRow, deleteRegistryRow, importRegistryFile, listRegistry, updateRegistryRow,
@@ -48,6 +49,16 @@ export function RegistryTab() {
   const [importFile, setImportFile] = useState<File | null>(null)
   const [preview, setPreview] = useState<{ rows: Record<string, unknown>[]; problems: { row: number; error: string }[] } | null>(null)
   const [importing, setImporting] = useState(false)
+  const previewId = useRef(0)
+  function clearImport() {
+    previewId.current++
+    setImportFile(null)
+    setPreview(null)
+  }
+  function closeImport() {
+    clearImport()
+    setImportOpen(false)
+  }
 
   const rowsQuery = useQuery({ queryKey: ['kb-registry', kind], queryFn: () => listRegistry(kind) })
   const rows: RegistryRow[] = rowsQuery.data?.rows ?? []
@@ -97,6 +108,10 @@ export function RegistryTab() {
     } catch (e) { message.error(errText(e, 180)) }
   }
 
+  const renderSwitch = (v: unknown, r: RegistryRow) => (
+    <ConfirmSwitch name={String(r.name || r.label || r.code || r.key || r.row_id || r.id)} checked={!!v}
+      description="修改将影响后续设计校验可用的条目。" onConfirm={on => patch(r, {enabled:on})} />
+  )
   const columns: ColumnsType<RegistryRow> =
     kind === 'standards'
       ? [
@@ -128,7 +143,7 @@ export function RegistryTab() {
         },
         {
           title: '启用', dataIndex: 'enabled', width: 70,
-          render: (v, r) => <Switch size="small" checked={!!v} onChange={(on) => patch(r, { enabled: on })} />,
+          render: renderSwitch,
         },
         {
           title: '', key: 'ops', width: 110,
@@ -178,9 +193,7 @@ export function RegistryTab() {
           title: '启用',
           dataIndex: 'enabled',
           width: 80,
-          render: (v, r) => (
-            <Switch size="small" checked={!!v} onChange={(on) => patch(r, { enabled: on })} />
-          ),
+          render: renderSwitch,
         },
         {
           title: '',
@@ -203,7 +216,7 @@ export function RegistryTab() {
     <Card
       title={
         <Space>
-          <Select value={kind} onChange={(v) => setKind(v)} style={{ width: 120 }}
+          <Select value={kind} onChange={v => { closeImport(); setKind(v) }} style={{ width: 120 }}
             options={KIND_TAB.map((k) => ({ value: k.value, label: k.label }))} />
           <span style={{ fontSize: 12, color: 'var(--text-3)', fontWeight: 400 }}>A4 校验优先读库（启停即时生效）</span>
         </Space>
@@ -211,7 +224,7 @@ export function RegistryTab() {
       extra={
         kind === 'standards' ? (
           <Space>
-            <Button onClick={() => { setImportOpen(true); setPreview(null); setImportFile(null) }}>批量导入</Button>
+            <Button onClick={() => setImportOpen(true)}>批量导入</Button>
             <Button type="primary" onClick={openStdNew}>＋ 新增军标条目</Button>
           </Space>
         ) : (
@@ -296,13 +309,13 @@ export function RegistryTab() {
       <Modal
         title={`批量导入（${KIND_TAB.find((k) => k.value === kind)?.label ?? kind}）`}
         open={importOpen}
-        onCancel={() => setImportOpen(false)}
+        onCancel={closeImport} closable={!importing} maskClosable={!importing} keyboard={!importing}
         width={680}
         footer={[
-          <Button key="cancel" onClick={() => setImportOpen(false)}>关闭</Button>,
+          <Button key="cancel" onClick={closeImport} disabled={importing}>关闭</Button>,
           <Button key="do" type="primary" loading={importing} disabled={!preview || (preview?.problems.length ?? 0) > 0}
             onClick={async () => {
-              if (!importFile) return
+              if (!importFile || !preview || preview.problems.length || importing) return
               setImporting(true)
               try {
                 const r = await importRegistryFile(kind, importFile, false)
@@ -310,7 +323,7 @@ export function RegistryTab() {
                 if ((r.errors ?? []).length > 0) {
                   message.warning(r.errors!.slice(0, 3).map((e) => `第${e.row}行: ${e.error}`).join('；'))
                 }
-                setImportOpen(false)
+                closeImport()
                 void queryClient.invalidateQueries({ queryKey: ['kb-registry', kind] })
               } catch (e) { message.error(errText(e, 200)) } finally { setImporting(false) }
             }}>
@@ -322,16 +335,20 @@ export function RegistryTab() {
           <Alert type="info" showIcon
             message="上传 xlsx / csv（首行为列头，直接用字段名：code / name / applies_to / requirement / expr / confidence / enabled；enabled 支持 是/否/启用/停用/true/false）。按编号（code）upsert：已存在则更新，新增则插入。真实 GJB 标准文本经授权后由此入口规模化录入。" />
           <Upload.Dragger
-            maxCount={1}
+            maxCount={1} disabled={importing}
             accept=".xlsx,.csv"
             beforeUpload={(f) => {
-              setImportFile(f); setPreview(null)
+              const id = ++previewId.current
+              setImportFile(f)
+              setPreview(null)
               importRegistryFile(kind, f, true)
-                .then((r) => setPreview({ rows: r.rows, problems: r.problems }))
-                .catch((e) => message.error(errText(e, 200)))
+                .then(r => {
+                  if (id === previewId.current) setPreview({ rows: r.rows, problems: r.problems })
+                })
+                .catch(e => { if (id === previewId.current) message.error(errText(e, 200)) })
               return false
             }}
-            onRemove={() => { setImportFile(null); setPreview(null) }}
+            onRemove={clearImport}
             fileList={importFile ? [{ uid: '1', name: importFile.name } as never] : []}
           >
             <p className="ant-upload-text" style={{ fontSize: 13 }}>点击或拖拽 xlsx / csv 到此区域</p>

@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { PreferredDetails } from '../../components/PersonalPreferences'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Alert, App as AntdApp, Button, Card, Checkbox, Form, Image, Input, Modal, Radio, Select, Space, Table, Tag, Typography,
@@ -10,7 +11,12 @@ import {
 } from '../../api/workflow'
 import { getSessionVisionViewsUrl } from '../../api/sessions'
 import { updateParameter, type ParamProposal } from '../../api/cadAgent'
-import { previewRecipeCoverage } from '../../api/references'
+import { get, post, errText } from '../../api/client'
+import { RetrievalTrace } from './RetrievalTrace'
+import { ContextUsage, MemoryReview, TaskEvidence } from './MemoryReview'
+import { DeviceCheck, DesignRestrictions, ParameterChecks, editedObjectives, prepareObjectives } from './ParameterChecks'
+import { CadStrategy, type Choice, type Preview } from './CadStrategy'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { ApiError } from '../../api/client'
 import { confirmParamProposals, ignoreParamProposal, listParamProposals, listTunes } from '../../api/cadAgent'
 import { summarizeTunes } from './tuneSummary'
@@ -21,19 +27,21 @@ import {
   aggregateUnresolved, buildVersionList, diffIr2Params, latestApprovedGate2,
   type ComboVersionRow, type ParamDiffRow,
 } from './comboView'
-import { ParamTable, parseKbRef } from '../../components/ParamTable'
+import { latestChanges, ModelChecks, ReviewParameters } from './ReviewBoard'
+import './review.css'
+import { isPlaceholder, parameterUsage, parseKbRef } from '../../components/ParamTable'
 import { TraceDrawer } from '../../components/TraceDrawer'
 import { KbRefDrawer } from '../../components/KbRefDrawer'
 import { ReviewAnnotation } from '../../components/ReviewAnnotation'
 import { hasAnyRole, useAuthStore } from '../../stores/authStore'
-import { ir1Degraded, normalizeMissingItems, gateLabel, stageLabel } from '../../lib/stageLabel'
+import { ir1Degraded, normalizeMissingItems, gateLabel, stageLabel, fmtTime } from '../../lib/stageLabel'
 
-const GATE_TITLE: Record<string, string> = { gate1: '审阅关①（IR2 参数方案）', gate2: '审阅关②（IR3 + IR4）' }
 
 /** E1 参数变更提案卡（T11.3）：微调定稿实测几何 vs 登记参数的偏差，人工确认后回写 IR2
  *  （value+derivation 同步）→ IR4/IR5 定向失效 → A4 重算 → 回审阅关②复审。 */
 function ProposalCard({ sessionId }: { sessionId: string }) {
-  const { message } = AntdApp.useApp()
+  const { message, modal } = AntdApp.useApp()
+  const writer = hasAnyRole(useAuthStore(s => s.roles), ['admin', 'designer'])
   const queryClient = useQueryClient()
   const [busy, setBusy] = useState(false)
   const proposalsQuery = useQuery({
@@ -42,19 +50,35 @@ function ProposalCard({ sessionId }: { sessionId: string }) {
     refetchInterval: 30_000,
   })
   const proposals = proposalsQuery.data?.proposals ?? []
+  if (proposalsQuery.isError) return <Alert type="warning" showIcon message="暂时无法核对微调后的尺寸偏差"
+    action={<Button size="small" onClick={() => void proposalsQuery.refetch()}>重试</Button>} />
   if (proposalsQuery.isLoading || proposals.length === 0) return null
   const pending = proposals.filter((p) => p.status === 'proposed')
 
+  const changes = latestChanges(pending)
+  const newest = new Set(changes.map(p => p.id))
+  function requestApply(items: ParamProposal[]) {
+    if (!writer || busy || !items.length) return
+    const final = latestChanges(items)
+    modal.confirm({
+      title: '将模型实测值写入设计方案？',
+      content: <div>{final.length < items.length && <p>同一参数只应用最新一轮的实测值。</p>}
+        {final.map(p => <div key={p.id}>{p.param_name || '未命名尺寸'} · {p.old_value} → {p.new_value} {p.unit}</div>)}
+        <p>系统将生成新方案版本，重新校验模型并提交复审。原校验结果和报告将失效。</p></div>,
+      okText: '确认并重新校验', cancelText: '返回核对',
+      onOk: () => apply(items.map(p => p.id)),
+    })
+  }
   async function apply(ids: string[]) {
     setBusy(true)
     try {
       const r = await confirmParamProposals(sessionId, ids)
-      message.success(`已回写 IR2 v${r.ir2_version}（${r.applied} 项参数），A4 重算后将回到审阅关②复审`)
+      message.success(`已更新 ${r.applied} 项参数，方案 v${r.ir2_version} 将重新校验并提交复审`)
       void queryClient.invalidateQueries({ queryKey: ['ir', sessionId] })
       void queryClient.invalidateQueries({ queryKey: ['session', sessionId] })
       void queryClient.invalidateQueries({ queryKey: ['e1-proposals', sessionId] })
     } catch (e) {
-      message.error(e instanceof ApiError ? e.message : 'E1 回写失败')
+      message.error(e instanceof ApiError ? e.message : '参数更新失败')
     } finally {
       setBusy(false)
     }
@@ -73,55 +97,71 @@ function ProposalCard({ sessionId }: { sessionId: string }) {
   }
 
   const columns: ColumnsType<ParamProposal> = [
-    { title: '参数', dataIndex: 'param_name', width: 150, render: (v, r) => <span>{v}<Typography.Text type="secondary" style={{ fontSize: 11, marginLeft: 6 }}>{r.param_id}</Typography.Text></span> },
-    { title: '轮次', dataIndex: 'round_no', width: 60, render: (v) => `r${v}` },
-    { title: '原登记值', width: 110, render: (_, r) => `${r.old_value} ${r.unit}` },
-    { title: '实测值', width: 110, render: (_, r) => <b style={{ color: 'var(--err)' }}>{r.new_value} {r.unit}</b> },
-    { title: '偏差', dataIndex: 'delta_pct', width: 80, render: (v) => <Tag color={v >= 20 ? 'red' : 'orange'}>+{v}%</Tag> },
-    { title: '状态', dataIndex: 'status', width: 90, render: (s) => s === 'proposed' ? <Tag color="gold">待确认</Tag> : s === 'applied' ? <Tag color="green">已回写</Tag> : <Tag>已忽略</Tag> },
+    { title: '参数', dataIndex: 'param_name', render: v => v || '未命名尺寸' },
+    { title: '轮次', dataIndex: 'round_no', width: 72, render: (v) => `第 ${v} 轮` },
+    { title: '原登记值', width: 92, render: (_, r) => `${r.old_value} ${r.unit}` },
+    { title: '实测值', width: 92, render: (_, r) => <b style={{ color: 'var(--err)' }}>{r.new_value} {r.unit}</b> },
+    { title: '偏差幅度', dataIndex: 'delta_pct', width: 82, render: (v) => <Tag color={v >= 20 ? 'red' : 'orange'}>{v}%</Tag> },
+    { title: '状态', dataIndex: 'status', width: 78, render: (s,r) =>
+      s === 'proposed' ? newest.has(r.id) ? <Tag color="gold">待确认</Tag> : <Tag>较早轮次</Tag>
+        : s === 'applied' ? <Tag color="green">已回写</Tag> : <Tag>{s === 'superseded' ? '已替代' : '已忽略'}</Tag> },
     {
       title: '操作', key: 'ops', width: 130,
-      render: (_, r) => r.status === 'proposed' ? (
+      render: (_, r) => writer && r.status === 'proposed' ? (
         <Space size={4}>
-          <Button size="small" type="primary" ghost loading={busy} onClick={() => void apply([r.id])}>应用</Button>
-          <Button size="small" loading={busy} onClick={() => void ignore(r.id)}>忽略</Button>
+          <Button size="small" type="primary" ghost loading={busy} disabled={!newest.has(r.id)}
+            onClick={() => requestApply(pending.filter(p => p.param_id === r.param_id))}>应用</Button>
+          <Button size="small" loading={busy} onClick={() => modal.confirm({ title: '忽略这条实测偏差？', content: '将保留原登记值。', okText: '确认忽略', cancelText: '取消', onOk: () => ignore(r.id) })}>忽略</Button>
         </Space>
-      ) : r.status === 'applied' ? <Typography.Text type="secondary" style={{ fontSize: 11 }}>IR2 v{r.applied_ir2_version}</Typography.Text> : null,
+      ) : r.status === 'applied' ? <Typography.Text type="secondary" style={{ fontSize: 11 }}>方案 v{r.applied_ir2_version}</Typography.Text> : null,
     },
   ]
 
   return (
     <Card
       size="small"
-      title="参数变更提案（E1 反向回写）"
+      title="微调后的尺寸偏差"
       extra={
-        pending.length > 0 && (
-          <Button size="small" type="primary" loading={busy} onClick={() => void apply(pending.map((p) => p.id))}>
-            全部应用（{pending.length}）
+        writer && pending.length > 0 && (
+          <Button size="small" loading={busy} onClick={() => requestApply(pending)}>
+            全部应用（{changes.length}）
           </Button>
         )
       }
     >
-      <Alert
-        type="info" showIcon style={{ marginBottom: 10 }}
-        message="FreeCAD 微调实测几何与登记参数存在自动可映射的偏差（仅长度类联动项）。应用后 IR2 追加新版本并触发下游重算与审阅关②复审；忽略则维持原值。"
-      />
-      <Table rowKey="id" size="small" pagination={false} columns={columns} dataSource={proposals} />
+      <p style={{ margin: '0 0 10px', color: 'var(--text-2)' }}>
+        {writer ? '应用后将更新方案并重新校验，忽略则保留原值。' : '实测偏差由设计人员或管理员确认。'}
+      </p>
+      <Table rowKey="id" size="small" className="rb-deviations" pagination={false} columns={columns}
+        scroll={{ x: 640 }} dataSource={proposals} />
     </Card>
   )
 }
 const REWORK_OPTIONS: Record<string, { value: string; label: string }[]> = {
   gate1: [
-    { value: 'A2', label: 'A2 方案生成（默认）' },
-    { value: 'A1', label: 'A1 需求解析' },
+    { value: 'A2', label: '重新生成方案（默认）' },
+    { value: 'A1', label: '重新解析需求并补查' },
   ],
   gate2: [
-    { value: 'A2', label: 'A2 方案生成' },
-    { value: 'A3', label: 'A3 CAD 建模' },
+    { value: 'A2', label: '重新生成方案' },
+    { value: 'A3', label: '重新建模' },
   ],
 }
 
-export function ReviewTab({
+// 同版本 HTTP 对账保留手动修改。会话、审批阶段、需求或方案换版后重置表单与意见。
+export function ReviewTab(props: Omit<Parameters<typeof VersionReview>[0], 'clearDraft'>) {
+  const { sessionId, gate, paused, versions } = props
+  const scope = [sessionId, gate, paused, versions?.IR1, versions?.IR2, versions?.IR3, versions?.IR4].join(':')
+  const [cleared, setCleared] = useState(false)
+  return <>
+    {cleared && <Alert type="warning" showIcon closable onClose={() => setCleared(false)}
+      message="已离开原审阅版本，未提交的修改已清除。请按当前版本重新核对。" />}
+    <VersionReview key={scope} {...props} clearDraft={setCleared} />
+  </>
+}
+
+function VersionReview({
+  clearDraft,
   sessionId,
   gate,
   paused,
@@ -131,9 +171,12 @@ export function ReviewTab({
   ir4,
   reviews,
   versions,
+  onGoModel,
+  ir0RawText,
   onGoReport,
   onDecided,
 }: {
+  clearDraft: (cleared: boolean) => void
   sessionId: string
   gate: 'gate1' | 'gate2' | null
   paused: boolean
@@ -144,8 +187,10 @@ export function ReviewTab({
   reviews: ReviewRecord[]
   /** T14.6 审阅版本条件：审阅人实际查看的各 IR 版本（缺省不携带=旧客户端行为） */
   versions?: { IR1?: number; IR2?: number; IR3?: number; IR4?: number; IR5?: number }
+  onGoModel?: () => void
+  ir0RawText?: string | null
   onGoReport?: () => void
-  onDecided: () => void
+  onDecided: (approved: boolean) => Promise<void>
 }) {
   const { message } = AntdApp.useApp()
   const queryClient = useQueryClient()
@@ -158,67 +203,118 @@ export function ReviewTab({
     enabled: gate === 'gate2',
   })
   const tuneSum = summarizeTunes(gate === 'gate2' ? tunesQuery.data?.sessions : undefined)
-  // T19.3（ADR-019 决策 2）：gate1 配方覆盖预览——device_type 元数据匹配 + 参数覆盖状态，
-  // 类型跑偏与缺参在 gate1 确定性可见（知识淹没拦截点）；device_type 缺省不查（A-16）
-  const coverageQuery = useQuery({
-    queryKey: ['recipe-coverage', sessionId, ir2?.device_type],
-    queryFn: () =>
-      previewRecipeCoverage({
-        device_type: ir2!.device_type as string,
-        ir2_parameters: params(ir2!),
-      }),
-    enabled: gate === 'gate1' && !!ir2?.device_type,
+  const navigate = useNavigate()
+  const location = useLocation()
+  useEffect(() => {
+    if (location.hash === '#history' && reviews.length) {
+      const frame = requestAnimationFrame(() => document.getElementById('history')?.scrollIntoView())
+      return () => cancelAnimationFrame(frame)
+    }
+  }, [location.hash, reviews.length])
+  const [savingPlan, setSavingPlan] = useState(false)
+  const planPath = '/kb/references/sessions/' + sessionId + '/plan'
+  const plan = useQuery({
+    queryKey: ['cad-plan', sessionId, versions?.IR2],
+    queryFn: () => get<Preview>(planPath, { version: versions?.IR2 }),
+    enabled: gate === 'gate1' && !!ir2 && !!versions?.IR2,
     retry: false,
   })
+  async function changePlan(choice: Choice) {
+    setSavingPlan(true)
+    try {
+      const body = choice.mode === 'manual' ? { mode: choice.mode, ref_id: choice.ref_id, kind: choice.kind, sha256: choice.sha256, catalog_version: choice.catalog_version } : choice
+      const res = await post<{version: number}>(planPath, { ...body, version: versions?.IR2 })
+      message.success('建模策略已保存至方案 v' + res.version)
+    } catch (e) {
+      message.error(errText(e))
+    } finally {
+      await queryClient.invalidateQueries({ queryKey: ['ir', sessionId] })
+      await queryClient.invalidateQueries({ queryKey: ['cad-plan', sessionId] })
+      setSavingPlan(false)
+    }
+  }
+  // 驳回也需提交当前被审版本，避免按缺省版本误处理另一版方案。
+  const expected = gate === 'gate1' ? versions?.IR2 : versions?.IR3
+  const snapshotProblem = !expected || !(gate === 'gate1' ? ir2 : ir3)
+    ? '尚未载入当前审阅版本，请刷新后再试。' : ''
+  function approvalProblem() {
+    if (gate === 'gate1' && ir2?.parameter_reviews?.some(r => r.reason === 'conflict'))
+      return '方案中有冲突值。请由设计人员核对取值并重算，或退回补查。'
+    if (!ir2?.parameters.length) return '方案缺少参数，请退回重新生成方案。'
+    if (gate === 'gate1') {
+      if (!ir2.parameters.some(p => ['explicit','confirmed','formula','standard'].includes(parameterUsage(p))))
+        return '暂无可用取值，请核对参数并重算后再批准。'
+      if (plan.isError || plan.data?.error || ['read_failed','db_unavailable'].includes(plan.data?.reason ?? ''))
+        return '未能确认建模策略，请返回方案重新检查模板。'
+      if (!plan.data || plan.isFetching) return '正在检查建模策略，请稍候。'
+      if (plan.data.missing?.length) return '当前配方缺少必要参数，请先修订需求或更换建模策略。'
+    } else if (gate === 'gate2') {
+      if (!ir4 || !versions?.IR4) return '当前模型缺少有效的校验报告，请重新校验后再批准。'
+      if (tunesQuery.isError) return '未能确认模型微调状态，请重新检查。'
+      if (!tunesQuery.data || tunesQuery.isFetching) return '正在检查模型微调状态，请稍候。'
+      if (tuneSum.active) return '模型正在微调，请先结束微调并校验最终版本。'
+    }
+    return ''
+  }
+  const [decisionOpen, setDecisionOpen] = useState(false)
 
   const [traceParam, setTraceParam] = useState<Ir2Param | null>(null)
   const [kbRefParam, setKbRefParam] = useState<Ir2Param | null>(null)
   const [decision, setDecision] = useState<'approved' | 'rejected'>('approved')
-  const [reworkStage, setReworkStage] = useState<string>(gate === 'gate2' ? (ir4?.issues.find((i) => i.suggestion)?.suggestion?.replace('back_to_', '') ?? 'A2') : 'A2')
+  const [reworkStage, setReworkStage] = useState<string>(gate === 'gate2' && ir3?.reference_used?.generation_source !== 'deterministic_recipe' ? (ir4?.issues.find((i) => i.suggestion)?.suggestion?.replace('back_to_', '') ?? 'A2') : 'A2')
+  const recipe = gate === 'gate2' && ir3?.reference_used?.generation_source === 'deterministic_recipe'
   const [annotations, setAnnotations] = useState('')
   // T15.6/C-0：IR4 fail 批准的显式人工例外（后端强制校验，前端同步拦截）
   const [exceptionGranted, setExceptionGranted] = useState(false)
   const [exceptionReason, setExceptionReason] = useState('')
+  const [editing, setEditing] = useState(false)
   const [editParam, setEditParam] = useState<Ir2Param | null>(null)
   const [editForm] = Form.useForm()
   const [ir1Editing, setIr1Editing] = useState(false)
   const [ir1Form] = Form.useForm()
   const [submitting, setSubmitting] = useState(false)
-
-  async function submit() {
-    if (decision === 'rejected' && !annotations.trim()) {
-      message.warning('驳回必须填写批注（整改依据）')
-      return
+  const [revising, setRevising] = useState(false)
+  const active = useRef(false)
+  const hasDraft = useRef(false)
+  useLayoutEffect(() => {
+    hasDraft.current = (ir1Editing && !revising) || (!!editParam && !editing) ||
+      (!submitting && !!(annotations.trim() || exceptionReason.trim() || exceptionGranted))
+  })
+  useLayoutEffect(() => {
+    active.current = true
+    return () => {
+      active.current = false
+      if (hasDraft.current) clearDraft(true)
     }
-    // T15.6/C-0（ADR-014 §5）：IR4 fail 批准必须显式人工例外（granted + 非空 reason）
-    if (gate === 'gate2' && decision === 'approved' && ir4?.overall === 'fail'
-        && (!exceptionGranted || !exceptionReason.trim())) {
-      message.warning('IR4 总体结论为 fail：批准必须勾选「人工例外」确认并填写例外理由（不得静默放行）')
-      return
-    }
-    if (decision === 'approved' && ir2 && params(ir2).length === 0) {
-      Modal.confirm({
-        title: 'IR2 为 0 项参数（降级产物），确认放行空方案？',
-        content: '空方案无法支撑 CAD 建模与合规校验，A4 的「pass」只是无可校验项。建议驳回并回退 A2（LLM 恢复后重算）；若批准，空方案将继续走到知识沉淀。',
-        okText: '仍要批准',
-        okButtonProps: { danger: true },
-        cancelText: '返回驳回',
-        onOk: () => doSubmit(),
-      })
-      return
-    }
-    doSubmit()
+  }, [clearDraft])
+  const [base, setBase] = useState<{ ir1: number; ir2: number; name?: string }>()
+  const allowRevision = gate === 'gate1' && paused && !!versions?.IR1 && !!versions?.IR2 && hasAnyRole(roles, ['admin', 'designer'])
+  function startRevision(name?: string, value = '') {
+    if (!ir1 || !allowRevision || !versions?.IR1 || !versions?.IR2) return
+    setBase({ ir1: versions.IR1, ir2: versions.IR2, name })
+    ir1Form.setFieldsValue({
+      objectives: prepareObjectives(ir1.objectives.filter(o => !isPlaceholder(o.value)), name, value),
+      missingText: Array.from(new Set([...(ir1.missing_items ?? []),
+        ...ir1.objectives.filter(o => isPlaceholder(o.value)).map(o => o.dimension)])).join('\n'),
+    })
+    setIr1Editing(true)
   }
 
-  async function doSubmit() {
+  const approved = decision === 'approved'
+  const failApproval = gate === 'gate2' && approved && ir4?.overall === 'fail'
+  const blocker = snapshotProblem || (savingPlan ? '正在保存建模策略，请稍候。' : '')
+    || (!approved && reworkStage==='A1' && annotations.length > 180 ? '补查意见请精简至 180 字以内。' : '')
+    || (!approved && recipe && reworkStage === 'A3' ? '当前使用参数化配方，请修改参数或退回方案。' : '')
+    || (approved ? approvalProblem() : !annotations.trim() ? '请填写需要修改的内容。' : '')
+    || (failApproval && (!exceptionGranted || !exceptionReason.trim()) ? '例外批准前请确认复核并填写理由。' : '')
+  const actionLabel = !approved ? '退回重算' : gate === 'gate1' ? '批准并开始建模'
+    : failApproval ? '例外批准并查看交付' : '批准并查看交付'
+
+  async function submit() {
+    if (submitting || !canDecide || !paused || !gate || !expected || blocker) return
     setSubmitting(true)
     try {
-      // T14.6（审查用例 09）：携带审阅人实际查看的快照版本——后台生成新版本后
-      // 旧页面提交会被 409 SNAPSHOT_STALE 拒绝，提示刷新复核，不自动代批。
-      // T15.6/C-0：gate2 批准额外携带 IR4 版本条件与（fail 时）人工例外字段。
-      const expected = gate === 'gate1' ? versions?.IR2 : gate === 'gate2' ? versions?.IR3 : versions?.IR5
-      const failApproval = gate === 'gate2' && decision === 'approved' && ir4?.overall === 'fail'
-      const effects = await postReview(sessionId, gate ?? 'gate1', {
+      const effects = await postReview(sessionId, gate, {
         decision,
         annotations: annotations.trim() ? [annotations.trim()] : [],
         reworkStage: decision === 'rejected' ? reworkStage : undefined,
@@ -229,230 +325,197 @@ export function ReviewTab({
       })
       message.success(
         decision === 'approved'
-          ? `已批准，流程进入${effects.resumed_to ? stageLabel(effects.resumed_to) : '下一阶段'}`
-          : `已驳回，回退${stageLabel(effects.rework_stage)}重算（原 ${effects.invalidated?.length ?? 0} 份下游产物已作废）`,
+          ? `已批准，流程进入${effects.resumed_to ? stageLabel(effects.resumed_to).replace(/^A\d+\s*/, '') : '下一阶段'}`
+          : `已驳回，回退${stageLabel(effects.rework_stage).replace(/^A\d+\s*/, '')}重算（原 ${effects.invalidated?.length ?? 0} 份下游产物已作废）`,
       )
       setAnnotations('')
       setExceptionGranted(false)
       setExceptionReason('')
-      onDecided()
+      try {
+        await onDecided(approved)
+      } catch {
+        message.warning('审阅已提交，页面未能刷新。请手动刷新查看进度。')
+      }
+      // 成功后保持本版操作锁，等父页面的阶段或版本更新卸载本组件。
+      setDecisionOpen(false)
     } catch (e) {
-      message.error(e instanceof ApiError ? e.message : '裁决提交失败')
-    } finally {
+      message.error(errText(e))
       setSubmitting(false)
     }
   }
 
   const errCount = ir4?.issues.filter((i) => i.severity === 'error').length ?? 0
 
+  const modelStage = gate === 'gate2' || (!gate && !!ir3)
+  const pending = ir2?.parameter_reviews ?? []
+  const conflicts = pending.filter(r => r.reason === 'conflict').length
+  const canWrite = hasAnyRole(roles, ['admin', 'designer'])
+  const resolve = allowRevision && ir1 ? startRevision : undefined
+  const notices = [
+    conflicts && `${conflicts} 项取值冲突`,
+    plan.data?.missing?.length && `${plan.data.missing.length} 项模板缺项`,
+  ].filter(Boolean)
+  const version = modelStage ? versions?.IR3 : versions?.IR2
+  const hint = !paused || !gate ? '当前没有待提交的审阅。'
+    : snapshotProblem ? '当前版本未载入，请刷新后再审阅。'
+    : !modelStage && notices.length ? `${notices.join('，')}。处理后才能批准建模。`
+    : approvalProblem() || (ir4?.overall === 'fail' && modelStage ? '请先核对校验错误。例外批准须填写理由。'
+      : modelStage && ir4?.overall === 'incomplete' ? '自动校验已结束，仍有待复核项，批准后将列入正式报告。'
+      : modelStage ? '核对实测尺寸和校验报告，批准后即可交付。' : '核对设计值和建模策略，批准后开始建模。')
+  const attention = !!gate && !!(snapshotProblem || approvalProblem() || (modelStage && ir4?.overall !== 'pass'))
+  const missing = ir1 ? normalizeMissingItems(ir1.missing_items).dims : []
+  const gaps = missing.filter(s => s.startsWith('待核对（'))
+  const otherMissing = missing.filter(s => !s.startsWith('待核对（'))
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      {paused && gate && (
-        <Alert
-          type="warning"
-          showIcon
-          message={`${GATE_TITLE[gate]} 待人工裁决`}
-          description={
-            <div style={{ fontSize: 12.5, lineHeight: 1.9 }}>
-              {gate === 'gate1' ? (
-                <>
-                  ① 查看下方 IR1 需求解析与 IR2 参数方案表（<b>点击参数行</b>可打开溯源抽屉）；<br />
-                  ② 滚动到本页底部「裁决」面板，选择批准或驳回整改；<br />
-                  ③ 驳回须选择回退目标并填写批注，提交后触发局部回算。
-                </>
-              ) : (
-                <>
-                  ① 先到{' '}
-                  <a onClick={() => onGoReport?.()}>「校验报告」页签查看 IR4 合规结论</a>
-                  {ir4 && errCount > 0 ? `（当前 fail，${errCount} 项 error）` : '（含 IR3 建模产物）'}；<br />
-                  ② 回到本页底部「裁决」面板，选择批准或驳回整改；<br />
-                  ③ 驳回须选择回退目标并填写批注，IR4 的回退建议会标注在对应选项上。
-                </>
-              )}
-              <div>
-                <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-                  裁决按钮在本页底部；仅 admin / reviewer 可操作，其他角色可查看。
-                </Typography.Text>
-              </div>
-            </div>
-          }
-        />
-      )}
-      {paused && gate && !canDecide && (
-        <Alert type="info" showIcon message="当前角色为只读，可查看但不可裁决。" />
-      )}
-      {paused && gate === 'gate1' && ir2 && params(ir2).length === 0 && (
-        <Alert
-          type="error"
-          showIcon
-          message="IR2 参数方案为 0 项（降级流程生成）"
-          description="空方案无法支撑 CAD 建模：建议驳回并回退 A2，待 LLM 恢复后重算；直接批准会在 A3 产生无效模型。"
-        />
-      )}
-
-      {ir1 && (
-        <Card
-          title="IR1 需求解析"
-          size="small"
-          extra={
-            <Space size={8}>
-              {gate === 'gate1' && paused && hasAnyRole(roles, ['admin', 'designer']) && (
-                <Button size="small" onClick={() => {
-                  ir1Form.setFieldsValue({
-                    objectives: ir1.objectives.map((o) => ({ dimension: o.dimension, value: String(o.value) })),
-                    missingText: (ir1.missing_items ?? []).join('\n'),
-                  })
-                  setIr1Editing(true)
-                }}>修订需求（人工核对）</Button>
-              )}
-              {ir1Degraded(ir1) ? <Tag color="warning">降级解析（LLM 规划不可用）</Tag> : undefined}
-            </Space>
-          }
-        >
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(64px, 88px) 1fr', rowGap: 6, fontSize: 12.5 }}>
-            {ir1.objectives.map((o) => (
-              <div key={o.dimension} style={{ display: 'contents' }}>
-                <span style={{ color: 'var(--text-3)' }}>{o.dimension}</span>
-                <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                  {String(o.value)}{' '}
-                  <Tag style={{ fontSize: 10, lineHeight: '14px', marginInlineEnd: 0 }}>{o.explicit ? '显式' : '推断'}</Tag>
-                </span>
-              </div>
-            ))}
-          </div>
-          {(() => {
-            const { dims } = normalizeMissingItems(ir1.missing_items)
-            if (dims.length === 0) return null
-            return (
-              <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 8 }}>
-                缺失项（A2 将提议并标注）：{dims.join('、')}
-              </Typography.Text>
-            )
-          })()}
-        </Card>
-      )}
-
-      {ir2 ? (
-        <Card
-          title={`IR2 参数方案表（${params(ir2).length} 项）`}
-          extra={
-            <Space size={8}>
-              {gate === 'gate1' && ir2.device_type && (
-                <Tag color="geekblue" title="A1 初判/A2 权威继承（ADR-019 决策 2）——gate1 类型核对点">
-                  设备类型：{ir2.device_type}
-                </Tag>
-              )}
-              {gate === 'gate2' && paused && hasAnyRole(roles, ['admin', 'designer']) && (
-                <Button size="small" onClick={() => { setEditParam(params(ir2)[0] ?? null); editForm.setFieldsValue({ pid: params(ir2)[0]?.id }) }}>
-                  修改参数（E1 正向）
-                </Button>
-              )}
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>点击参数行溯源反查</Typography.Text>
-            </Space>
-          }
-          styles={{ body: { padding: 0 } }}
-        >
-          {params(ir2).length === 0 ? (
-            <div style={{ padding: '20px 16px' }}>
-              <Alert
-                type="error"
-                showIcon
-                message="IR2 无参数（A2 由降级流程生成）"
-                description="建议驳回并回退 A2 / A1，待 LLM 恢复后重算；不建议批准空方案进入建模。"
-              />
-            </div>
-          ) : (
-            <ParamTable
-              params={params(ir2)}
-              onTrace={setTraceParam}
-              onKbRef={(p) => setKbRefParam(p)}
-            />
-          )}
-        </Card>
-      ) : (
-        <Card size="small"><Typography.Text type="secondary">IR2 尚未生成</Typography.Text></Card>
-      )}
-
-      {gate === 'gate1' && ir2?.device_type && (
-        <Card size="small" title="配方覆盖预览（gate1 拦截点 · ADR-019 决策 2）">
-          {coverageQuery.isLoading ? (
-            <Typography.Text type="secondary">查询中…</Typography.Text>
-          ) : coverageQuery.data?.matched ? (
-            coverageQuery.data.covered ? (
-              <Alert
-                type="success"
-                showIcon
-                message={`配方命中：${coverageQuery.data.ref_id}（参数覆盖完整）`}
-                description={`device_type=${ir2.device_type}——批准后 A3 将走确定性配方路径（零 LLM 生成，连通 by construction）。需求参数 ${coverageQuery.data.required?.length ?? 0} 项全部覆盖。`}
-              />
-            ) : (
-              <Alert
-                type="warning"
-                showIcon
-                message={`配方命中：${coverageQuery.data.ref_id}（缺参 ${coverageQuery.data.missing?.length ?? 0} 项——A3 将如实失败，绝不猜值）`}
-                description={`缺失参数：${coverageQuery.data.missing?.join('；') ?? ''}。建议驳回补参后重算，或人工确认本设计不适用该配方。`}
-              />
-            )
-          ) : (
-            <Typography.Text type="secondary">
-              无 active 配方命中 device_type={ir2.device_type}——A3 将走既有参考注入/生成路径（{coverageQuery.data?.reason ?? ''}）。
-            </Typography.Text>
-          )}
-        </Card>
-      )}
-
-      {ir3 && <Ir3Card ir3={ir3} params={params(ir2 ?? { design_document: '', parameters: [] })} />}
-
-      {ir3 && <VisionCheckCard sessionId={sessionId} vc={ir3.vision_check} ir3Version={versions?.IR3} />}
-
-      {gate === 'gate2' && <ProposalCard sessionId={sessionId} />}
-
+    <div className="review-board">
+      <header className="rb-head" data-attention={attention}>
+        <div role="status">
+          <h2>{modelStage ? '模型核对' : '方案核对'}{version ? <small>v{version}</small> : null}
+            {ir2?.device_type && <span>{ir2.device_type}</span>}</h2>
+          <p>{hint}</p>
+        </div>
+        <Space wrap size={8}>
+          {resolve && <Button disabled={submitting || savingPlan} onClick={() => resolve()}>修订需求</Button>}
+          {gate === 'gate2' && ir2 && paused && canWrite &&
+            <Button disabled={submitting || !params(ir2).some(p => typeof p.value === 'number' && ['explicit','confirmed'].includes(parameterUsage(p)))}
+              onClick={() => {
+                const p = params(ir2).find(p => typeof p.value === 'number' && ['explicit','confirmed'].includes(parameterUsage(p)))
+                setEditParam(p ?? null)
+                editForm.resetFields()
+                editForm.setFieldsValue({ pid: p?.id })
+              }}>修改参数</Button>}
+          {modelStage && ir3 && onGoModel && <Button onClick={onGoModel}>查看三维模型</Button>}
+          {paused && gate && canDecide && <Button type="primary" loading={submitting} disabled={savingPlan}
+            onClick={() => setDecisionOpen(true)}>{gate === 'gate1' ? '审阅方案' : '审阅模型'}</Button>}
+        </Space>
+      </header>
+      {paused && gate && !canDecide &&
+        <Alert type="info" showIcon message="审阅决定由审阅人或管理员提交。" />}
+      <div className="rb-grid" data-plan={gate === 'gate1'}>
+        <div className="rb-stack rb-main">
+          {modelStage && <ModelChecks parameters={ir2?.parameters} report={ir4} model={ir3} onGoReport={onGoReport} />}
+          {gate === 'gate2' && <ProposalCard sessionId={sessionId} />}
+          {ir2 ? <ReviewParameters rows={params(ir2)} model={modelStage ? ir3 : null}
+            onConfirm={submitting || savingPlan ? undefined : resolve}
+            onTrace={setTraceParam} onKbRef={setKbRefParam}
+            onEvidence={p => navigate('/sessions/' + sessionId + '/evidence?param=' + encodeURIComponent(p.id), { state: location.state })} />
+            : <div className="rb-panel rb-empty">方案尚未生成。</div>}
+          {gate === 'gate1' && ir2 && <CadStrategy data={plan.data} error={plan.error}
+            busy={savingPlan || submitting} editable={paused && canWrite}
+            save={changePlan} refresh={() => void plan.refetch()} />}
+        </div>
+        <aside className="rb-stack rb-side" aria-label="核对事项与原始材料">
+          {gate === 'gate1' && <ParameterChecks items={pending} missing={plan.data?.missing} onResolve={resolve} />}
+          {gate === 'gate1' && ir2 && <>
+            <DeviceCheck scheme={ir2} />
+            <DesignRestrictions scheme={ir2} />
+          </>}
+          <MemoryReview items={ir2?.memory_review} onResolve={submitting || savingPlan ? undefined : resolve} />
+          {(ir1 || ir0RawText) && <section className="rb-panel rb-goals">
+            <h3>设计要求</h3>
+            {ir0RawText && <p>{ir0RawText}</p>}
+            {ir1 && ir1Degraded(ir1) && <p className="rb-warn">需求未能完整解析，请对照原始描述。</p>}
+            {!!otherMissing.length && <p className="rb-warn">待补充或核对 · {otherMissing.join('、')}</p>}
+            {!!gaps.length && <details className="rb-gaps">
+              <summary>检索依据待核对 · {gaps.length} 项</summary>
+              <ul>{gaps.map(s => <li key={s}>{s.replace(/^待核对（([^）]+)）/, '$1 · ')}</li>)}</ul>
+            </details>}
+            {!!ir1?.objectives.length && <details open={!ir0RawText || ir1.objectives.length <= 5}>
+              <summary>已提取的目标 · {ir1.objectives.length} 项</summary>
+              <dl>{ir1.objectives.map((o,i) =>
+                <div key={i}><dt>{o.dimension}</dt><dd>{String(o.value ?? '待核对')}{!o.explicit && <small>推断</small>}</dd></div>)}</dl>
+            </details>}
+          </section>}
+          {gate !== 'gate1' && !!pending.length && <details className="sonar-detail">
+            <summary>方案阶段待核记录 · {pending.length} 项</summary><ParameterChecks items={pending} />
+          </details>}
+          <TaskEvidence memory={ir2?.task_memory} />
+        </aside>
+      </div>
+      {ir2?.design_document && <details className="sonar-detail"><summary>查看建模前的方案草稿</summary>
+        <p>此处保留原始草稿。尺寸及单位请对照设计参数和模型实测结果。</p>
+        <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.8 }}>{ir2.design_document}</div>
+      </details>}
+      {ir3 && <details className="sonar-detail"><summary>模型结构与视觉检查详情</summary>
+        <Ir3Card ir3={ir3} params={ir2?.parameters ?? []} />
+        <VisionCheckCard sessionId={sessionId} vc={ir3.vision_check} ir3Version={versions?.IR3} />
+      </details>}
+      {roles.includes('admin') && (!!ir1?.retrieval_trace?.length || ir2?.context_usage) &&
+        <PreferredDetails setting="expandTrace" className="sonar-detail"><summary>技术详情 · 检索过程与上下文用量</summary>
+          {!!ir1?.retrieval_trace?.length && <RetrievalTrace ir1={ir1} />}
+          <ContextUsage usage={ir2?.context_usage} />
+        </PreferredDetails>}
       <Modal
-        title="IR1 需求人工核对修订（P2-10）"
+        title="核对设计目标与参数" forceRender
+        confirmLoading={revising} closable={!revising} keyboard={!revising} maskClosable={false}
+        cancelButtonProps={{ disabled: revising }}
         open={ir1Editing}
         onCancel={() => setIr1Editing(false)}
-        okText="提交并重算 A2"
+        okText="确认并重算方案"
         width={640}
         onOk={async () => {
+          if (revising) return
           const values = await ir1Form.validateFields()
-          const objectives = (values.objectives as { dimension: string; value: string }[])
-            .filter((o) => o.dimension?.trim())
-            .map((o) => ({ dimension: o.dimension.trim(), value: Number.isNaN(Number(o.value)) ? o.value : Number(o.value), explicit: true }))
+          if (!active.current) return
+          if (!base || base.ir1 !== versions?.IR1 || base.ir2 !== versions?.IR2 || !allowRevision) {
+            message.warning('方案已发生变化，请关闭窗口，刷新后重新核对。')
+            return
+          }
+          const objectives = editedObjectives(values.objectives ?? [], ir1?.objectives ?? [], base.name)
+          if (!objectives.length) {
+            message.warning('请至少保留一个目标。')
+            return
+          }
+          const provided = new Set(objectives.filter(o => o.explicit && !isPlaceholder(o.value)).map(o => o.dimension))
+          if (objectives.some(o => isPlaceholder(o.value))) {
+            message.warning('请填写实际取值。暂时未知的项目请移至缺失项。')
+            return
+          }
+          setRevising(true)
           try {
-            const r = await reviseIr1(sessionId, {
+            await reviseIr1(sessionId, {
+              expected_ir1_version: base.ir1,
+              expected_ir2_version: base.ir2,
               objectives,
-              missing_items: String(values.missingText ?? '').split('\n').map((x: string) => x.trim()).filter(Boolean),
+              missing_items: String(values.missingText ?? '').split('\n').map((x: string) => x.trim())
+                .filter(x => x && !provided.has(x)),
               reason: '人工核对修订',
             })
-            message.success(`IR1 v${r.ir1_version} 已追加（${r.objectives} 项目标），下游失效并重算 A2——完成后回到审阅关①`)
+            message.success('已提交方案重算。请在新版本中核对取值和计算结果。')
             setIr1Editing(false)
             void queryClient.invalidateQueries({ queryKey: ['ir', sessionId] })
             void queryClient.invalidateQueries({ queryKey: ['session', sessionId] })
           } catch (e) {
-            message.error(e instanceof ApiError ? e.message : 'IR1 修订失败')
+            message.error(e instanceof ApiError ? e.message : '修订失败，请核对当前版本。')
+            void queryClient.invalidateQueries({ queryKey: ['ir', sessionId] })
+            void queryClient.invalidateQueries({ queryKey: ['session', sessionId] })
+          } finally {
+            setRevising(false)
           }
         }}
       >
         <Alert
           type="info" showIcon style={{ marginBottom: 12 }}
-          message="人工核对解析结果（设计 §5.1）：修订目标与缺失项后，IR1 追加新版本并重算 A2（不重新解析原文）。修订的目标将标记为「显式」。"
+          message="确认后按现有检索材料重新生成方案。新增或改动的值将作为明确要求，其余推断项保持原状。请保留单位，删除冲突的同义项。"
+          description="本次已填写明确值的同名缺失项将在提交时移除。工况或资料范围改变时，请退回需求解析重新检索。"
         />
         <Form form={ir1Form} layout="vertical">
           <Form.List name="objectives">
             {(fields, { add, remove }) => (
               <>
                 {fields.map((field) => (
-                  <Space key={field.key} align="baseline" style={{ display: 'flex', marginBottom: 4 }}>
-                    <Form.Item name={[field.name, 'dimension']} rules={[{ required: true, message: '维度必填' }]}
-                      style={{ marginBottom: 0, width: 180 }}>
-                      <Input placeholder="维度（如 声阵规模）" />
+                  <div key={field.key} style={{ display: 'grid', gap: 6, gridTemplateColumns:'minmax(0,1fr) minmax(0,1fr) auto', alignItems:'baseline', marginBottom:6 }}>
+                    <Form.Item name={[field.name, 'dimension']} rules={[{ required: true, whitespace: true, message: '请填写目标名称' }]}
+                      style={{ marginBottom: 0, minWidth: 0 }}>
+                      <Input aria-label={`第 ${field.name + 1} 项名称`} placeholder="目标名称" />
                     </Form.Item>
-                    <Form.Item name={[field.name, 'value']} rules={[{ required: true, message: '取值必填' }]}
-                      style={{ marginBottom: 0, width: 200 }}>
-                      <Input placeholder="取值" />
+                    <Form.Item name={[field.name, 'value']} rules={[{ required: true, whitespace: true, message: '请填写取值及单位' }]}
+                      style={{ marginBottom: 0, minWidth: 0 }}>
+                      <Input aria-label={`第 ${field.name + 1} 项取值`} placeholder="取值及单位" />
                     </Form.Item>
                     <Button type="text" size="small" danger onClick={() => remove(field.name)}>删除</Button>
-                  </Space>
+                  </div>
                 ))}
                 <Button type="dashed" size="small" onClick={() => add({ dimension: '', value: '' })} style={{ marginTop: 4 }}>
                   + 添加目标
@@ -467,42 +530,50 @@ export function ReviewTab({
       </Modal>
 
       <Modal
-        title="E1 正向参数更新（文档 → CAD）"
-        open={!!editParam}
+        title="更新参数并重新建模"
+        open={!!editParam} confirmLoading={editing} closable={!editing} keyboard={!editing}
+        cancelButtonProps={{disabled: editing}} maskClosable={false}
         onCancel={() => setEditParam(null)}
         okText="更新并重新建模"
         onOk={async () => {
-          if (!editParam) return
+          if (!editParam || editing) return
           const values = await editForm.validateFields()
-          if (values.value === undefined || Number.isNaN(Number(values.value)) || Number(values.value) <= 0) {
+          if (!active.current) return
+          if (values.value === undefined || !Number.isFinite(Number(values.value)) || Number(values.value) <= 0) {
             message.warning('参数值必须为正数')
             return
           }
+          setEditing(true)
           try {
             const r = await updateParameter(sessionId, editParam.id, { value: Number(values.value), reason: values.reason })
             const casc = r.cascaded?.length ? `，依赖重算 ${r.cascaded.length} 项下游公式参数` : ''
-            message.success(`已回写 IR2 v${r.ir2_version}（深度 ${r.depth}${casc}），A3 将按新参数重新建模，完成后回到审阅关②复审`)
+            message.success(`已更新方案 v${r.ir2_version}${casc}。重新建模后将提交复审。`)
             setEditParam(null)
             void queryClient.invalidateQueries({ queryKey: ['ir', sessionId] })
             void queryClient.invalidateQueries({ queryKey: ['session', sessionId] })
           } catch (e) {
-            message.error(e instanceof ApiError ? e.message : '正向更新失败')
+            message.error(e instanceof ApiError ? e.message : '参数更新失败')
+          } finally {
+            setEditing(false)
           }
         }}
       >
         <Alert
           type="warning" showIcon style={{ marginBottom: 12 }}
-          message={`将修改 ${editParam?.name ?? ''}（${editParam?.id ?? ''}，当前 ${String(editParam?.value ?? '')} ${editParam?.unit ?? ''}）`}
-          description="提交后 IR2 追加新版本，IR3/IR4/IR5 失效并重跑 A3/A4——完成后自动回到审阅关②复审（传播深度上限 3）。"
+          message={`将修改 ${editParam?.name ?? ''}（当前 ${String(editParam?.value ?? '')} ${editParam?.unit ?? ''}）`}
+          description="提交后将重新建模、校验并交由人工复审。原模型、校验结果和报告将失效。"
         />
         <Form form={editForm} layout="vertical">
           <Form.Item name="pid" label="参数">
             <Select
-              options={params(ir2 ?? { design_document: '', parameters: [] }).map((p) => ({ value: p.id, label: `${p.name}（${p.id}）= ${String(p.value)} ${p.unit}` }))}
-              onChange={(v) => setEditParam(params(ir2 ?? { design_document: '', parameters: [] }).find((p) => p.id === v) ?? null)}
+              options={params(ir2 ?? { design_document: '', parameters: [] }).filter(p => typeof p.value === 'number' && ['explicit','confirmed'].includes(parameterUsage(p))).map((p) => ({ value: p.id, label: `${p.name} · ${String(p.value)} ${p.unit}` }))}
+              onChange={v => {
+                setEditParam(ir2?.parameters.find(p => p.id === v) ?? null)
+                editForm.resetFields(['value', 'reason'])
+              }}
             />
           </Form.Item>
-          <Form.Item name="value" label="新值" rules={[{ required: true }]}>
+          <Form.Item name="value" label={'新值（' + (editParam?.unit || '无单位') + '）'} rules={[{ required: true }]}>
             <Input type="number" />
           </Form.Item>
           <Form.Item name="reason" label="变更理由">
@@ -511,73 +582,65 @@ export function ReviewTab({
         </Form>
       </Modal>
 
-      {gate && tuneSum.active && (
-        <Alert
-          type="warning"
-          showIcon
-          message={`存在进行中的 FreeCAD 微调会话（已 ${tuneSum.active.rounds?.length ?? 0} 轮）`}
-          description="设计人员可能仍在修改模型——每轮微调会产生新的 IR3 版本。建议先让其「定稿」再裁决，确保审阅的即交付的版本。"
-        />
-      )}
-
-      {gate && (
-        <Card
-          title="裁决"
-          extra={<Typography.Text type="secondary" style={{ fontSize: 11.5 }}>批准 = 放行下一阶段 · 驳回 = 回退重算（下游快照失效）</Typography.Text>}
-        >
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 16 }}>
-            <div>
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>裁决</Typography.Text>
-              <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <Radio checked={decision === 'approved'} onChange={() => setDecision('approved')}><b>批准</b>，管线恢复运行</Radio>
-                <Radio checked={decision === 'rejected'} onChange={() => setDecision('rejected')}><b>驳回整改</b>，触发局部回算（A-11）</Radio>
+      {paused && gate && canDecide && (
+        <Modal open={decisionOpen} title={gate === 'gate1' ? '方案审阅' : '模型与校验审阅'}
+          width={550} okText={actionLabel} cancelText="返回核对" confirmLoading={submitting}
+          okButtonProps={{ disabled: !!blocker, danger: !approved || failApproval }}
+          cancelButtonProps={{ disabled: submitting }} keyboard={!submitting} closable={!submitting}
+          maskClosable={false} onCancel={() => setDecisionOpen(false)} onOk={submit}>
+          <Space direction="vertical" size={14} style={{width:'100%'}}>
+            <Space wrap>
+              {versions?.IR2 && <Tag>方案 v{versions.IR2}</Tag>}
+              {gate==='gate2' && versions?.IR3 && <Tag>模型 v{versions.IR3}</Tag>}
+              {gate==='gate2' && versions?.IR4 && ir4 && <Tag color={ir4.overall==='pass'?'green':ir4.overall==='fail'?'red':'orange'}>
+                校验 v{versions.IR4} · {{pass:'通过',fail:'未通过',incomplete:'验证不完整'}[ir4.overall]}
+              </Tag>}
+              <span>{ir2?.parameters.length ?? 0} 项参数</span>
+            </Space>
+            <Radio.Group aria-label="审阅决定" value={decision} disabled={submitting}
+              onChange={e => setDecision(e.target.value)}>
+              <Radio value="approved">批准</Radio>
+              <Radio value="rejected">退回修改</Radio>
+            </Radio.Group>
+            {!approved ? <>
+              <div>
+                <div style={{marginBottom:6}}>从哪个阶段重新开始？</div>
+                <Radio.Group aria-label="回退目标" value={reworkStage} disabled={submitting}
+                  onChange={e => setReworkStage(e.target.value)}>
+                  {REWORK_OPTIONS[gate].map(o => <Radio value={o.value} key={o.value} disabled={recipe && o.value === 'A3'}>
+                    {o.label.split('（')[0]}
+                    {gate==='gate2' && ir4?.issues.some(i=>i.suggestion==='back_to_'+o.value)
+                      && <Tag color="warning">建议</Tag>}
+                  </Radio>)}
+                </Radio.Group>
               </div>
-            </div>
+              <Alert showIcon type="warning" message="该阶段及后续产物将失效，重算后需要再次审阅。"
+                description={recipe ? '配方按参数生成固定几何。改尺寸请返回页面点「修改参数」，换策略请退回方案。'
+                  : reworkStage === 'A1' ? '意见会用作补查方向。请勿填写密钥或无关信息。'
+                  : reworkStage === 'A2' ? '意见会用于取证和方案改写。要改变明确要求，请先在方案页修订需求。'
+                  : '意见会送交建模步骤。若要改变已确认尺寸，请使用「修改参数」。'} />
+            </> : failApproval ? <>
+              <Alert type="error" showIcon message={`校验未通过，发现 ${errCount} 项错误。建议退回修改。`}
+                description="如确需例外批准，复核记录和理由将写入正式报告。" />
+              <Checkbox checked={exceptionGranted} disabled={submitting} onChange={e=>setExceptionGranted(e.target.checked)}>
+                我已逐项复核错误，确认本次例外批准
+              </Checkbox>
+              <Input.TextArea aria-label="例外理由" rows={2} value={exceptionReason} disabled={submitting}
+                placeholder="填写例外理由（必填）" onChange={e=>setExceptionReason(e.target.value)} />
+            </> : <Alert type={gate==='gate2' && ir4?.overall==='incomplete' ? 'warning':'info'} showIcon
+              message={gate==='gate1' ? '批准后，系统将按当前方案生成三维模型并校验。'
+                : ir4?.overall==='incomplete' ? '自动校验已结束，仍有待复核项。批准后，这些未决项会列入正式报告。'
+                : '批准后将锁定当前版本，您可以下载正式报告及对应模型。'} />}
             <div>
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>回退目标{decision === 'rejected' ? '' : '（驳回时生效）'}</Typography.Text>
-              <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {(REWORK_OPTIONS[gate] ?? REWORK_OPTIONS.gate1).map((o) => (
-                  <Radio key={o.value} disabled={decision !== 'rejected'} checked={reworkStage === o.value} onChange={() => setReworkStage(o.value)}>
-                    <b>{o.label.split('（')[0]}</b>
-                    {gate === 'gate2' && ir4?.issues.some((i) => i.suggestion === `back_to_${o.value}`) && (
-                      <Tag color="warning" style={{ marginLeft: 6 }}>IR4 建议</Tag>
-                    )}
-                  </Radio>
-                ))}
-              </div>
+              <label htmlFor="review-comment">审阅意见{approved?'（选填）':'（必填）'}</label>
+              <Input.TextArea id="review-comment" rows={3} maxLength={!approved && reworkStage==='A1' ? 180 : 2000} showCount style={{marginTop:6}} value={annotations} disabled={submitting}
+                placeholder={approved?'记录核对依据或备注':'说明需要修改的内容'} onChange={e=>setAnnotations(e.target.value)} />
             </div>
-            <div>
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>批注{decision === 'rejected' ? '（必填）' : ''}</Typography.Text>
-              <Input.TextArea
-                style={{ marginTop: 6 }}
-                rows={3}
-                value={annotations}
-                onChange={(e) => setAnnotations(e.target.value)}
-                placeholder="裁决依据、整改要求…"
-              />
-              <Space style={{ marginTop: 8, justifyContent: 'flex-end', width: '100%' }}>
-                <Button type="primary" loading={submitting} disabled={!canDecide} onClick={submit}>提交裁决</Button>
-              </Space>
-            </div>
-            {gate === 'gate2' && decision === 'approved' && ir4?.overall === 'fail' && (
-              <div style={{ gridColumn: '1 / -1', border: '1px solid rgba(220,38,38,.4)', borderRadius: 8, padding: '10px 12px' }}>
-                <Alert
-                  type="error" showIcon style={{ marginBottom: 8 }}
-                  message={`IR4 总体结论为 fail（${errCount} 项 error）——按 ADR-014 §5，批准必须携带显式人工例外，不得静默放行`}
-                />
-                <Checkbox checked={exceptionGranted} onChange={(e) => setExceptionGranted(e.target.checked)}>
-                  确认人工例外：本人已复核全部 error 项并决定放行
-                </Checkbox>
-                <Input.TextArea
-                  style={{ marginTop: 8 }} rows={2}
-                  value={exceptionReason}
-                  onChange={(e) => setExceptionReason(e.target.value)}
-                  placeholder="例外理由（必填，将随批准组合凭证入档，并出现在正式批准版文档中）"
-                />
-              </div>
-            )}
-          </div>
-        </Card>
+            {blocker && <Alert showIcon type="warning" message={blocker}
+              action={approved && gate==='gate2' && tunesQuery.isError ?
+                <Button size="small" onClick={()=>void tunesQuery.refetch()}>重新检查</Button> : undefined}/>}
+          </Space>
+        </Modal>
       )}
 
       {/* T15.6/C-2：组合卡在批准后（gate=null）才是关键读侧视图——组件自隐藏（无 gate2 批准凭证不渲染） */}
@@ -591,7 +654,7 @@ export function ReviewTab({
       />
 
       {reviews.length > 0 && (
-        <Card title="裁决历史" size="small" styles={{ body: { padding: 0 } }}>
+        <Card id="history" title="审阅记录" size="small" style={{ scrollMarginTop: 165 }} styles={{ body: { padding: 0 } }}>
           <ReviewTable records={reviews} />
         </Card>
       )}
@@ -859,7 +922,6 @@ function ComboCard({ sessionId, reviews, versions, ir1, ir2, ir4 }: {
     { title: '内容哈希', dataIndex: 'sha16', width: 160, render: (v) => <span style={{ fontFamily: 'monospace', fontSize: 11.5 }}>{v ? `${v}…` : '—'}</span> },
   ]
   const diffColumns: ColumnsType<ParamDiffRow> = [
-    { title: '参数ID', dataIndex: 'param_id', width: 90, render: (v) => <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{v}</span> },
     { title: '名称', dataIndex: 'name', width: 150, ellipsis: true },
     { title: '批准时值', dataIndex: 'combo_value', width: 130 },
     { title: '当前值', dataIndex: 'latest_value', width: 130 },
@@ -874,50 +936,52 @@ function ComboCard({ sessionId, reviews, versions, ir1, ir2, ir4 }: {
 
   return (
     <Card
-      title="批准版本组合（gate2 批准凭证）"
+      title="已批准的交付版本"
       size="small"
       extra={
         <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-          批准于 {String(combo.record.decided_at).replace('T', ' ').slice(0, 19)} · 政策 v{String(combo.metadata.policy_version ?? '1')}
+          批准于 {fmtTime(combo.record.decided_at)}
         </Typography.Text>
       }
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            批准时 IR4 总体结论：
+            批准时的模型校验结果
           </Typography.Text>{' '}
-          <Tag color={overallColor}>{String(policy?.ir4_overall ?? 'unknown')}</Tag>
+          <Tag color={overallColor}>{({pass:'通过', fail:'未通过', incomplete:'验证不完整'} as Record<string,string>)[String(policy?.ir4_overall)] ?? '未知'}</Tag>
           {exception?.granted && (
             <Typography.Text style={{ fontSize: 12.5, color: 'var(--err)' }}>
               人工例外已授予：{exception.reason}
             </Typography.Text>
           )}
-          <Table rowKey="ir_type" size="small" pagination={false} columns={versionColumns} dataSource={versionRows} />
+          <details><summary>版本记录与技术标识</summary>
+            <Table rowKey="ir_type" size="small" pagination={false} columns={versionColumns} dataSource={versionRows} />
+          </details>
         </div>
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            未决项（凭证入档 + 现场聚合，{unresolved.length} 项）
+            待核事项 · {unresolved.length} 项
           </Typography.Text>
           <div style={{ marginTop: 6, display: 'flex', flexWrap: 'wrap', gap: 6 }}>
             {unresolved.length === 0 ? (
               <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>无未决项</Typography.Text>
             ) : unresolved.map((u) => (
               <Tag key={`${u.source}::${u.ref}`} color={u.source === 'IR1' ? 'blue' : 'gold'} style={{ fontSize: 11 }}>
-                {u.source}：{u.ref}{u.from_record ? '' : '（现场）'}
+                {u.source === 'IR1' ? '需求' : '校验'} · {u.ref}
               </Tag>
             ))}
           </div>
         </div>
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            全参数对照（批准组合 IR2{comboIr2Version != null ? ` v${comboIr2Version}` : ''} vs 当前{latestIr2Version != null ? ` v${latestIr2Version}` : ''}）——{changedRows.length} 项差异
+            参数对照（批准方案{comboIr2Version != null ? ` v${comboIr2Version}` : ''} 与当前{latestIr2Version != null ? ` v${latestIr2Version}` : ''}）——{changedRows.length} 项差异
           </Typography.Text>
           {needsHistorical && historicalQuery.isLoading ? (
-            <Typography.Text type="secondary" style={{ fontSize: 12.5, display: 'block', marginTop: 6 }}>组合 IR2 内容读取中…</Typography.Text>
+            <Typography.Text type="secondary" style={{ fontSize: 12.5, display: 'block', marginTop: 6 }}>正在读取批准方案…</Typography.Text>
           ) : comboIr2 == null ? (
             <Typography.Text type="secondary" style={{ fontSize: 12.5, display: 'block', marginTop: 6 }}>
-              批准组合 IR2 内容不可读（可能已被清理），参数对照不可用——正式导出同样将被拒绝。
+              无法读取批准时的方案，暂时无法对照参数或导出正式报告。
             </Typography.Text>
           ) : changedRows.length === 0 ? (
             <Typography.Text type="secondary" style={{ fontSize: 12.5, display: 'block', marginTop: 6 }}>
@@ -934,14 +998,14 @@ function ComboCard({ sessionId, reviews, versions, ir1, ir2, ir4 }: {
 
 function ReviewTable({ records }: { records: ReviewRecord[] }) {
   const columns: ColumnsType<ReviewRecord> = [
-    { title: '审阅关', dataIndex: 'gate', width: 100, render: (v) => gateLabel(v) },
-    { title: '裁决', dataIndex: 'decision', width: 90, render: (v) => <Tag color={v === 'approved' ? 'success' : 'error'}>{v === 'approved' ? '批准' : '驳回'}</Tag> },
+    { title: '阶段', dataIndex: 'gate', width: 100, render: (v) => gateLabel(v) },
+    { title: '决定', dataIndex: 'decision', width: 90, render: (v) => <Tag color={v === 'approved' ? 'success' : 'error'}>{v === 'approved' ? '批准' : '驳回'}</Tag> },
     {
       title: '审阅人', key: 'reviewer', width: 110,
-      render: (_, r) => <span style={{ fontSize: 12 }}>{r.reviewer_name || (r.reviewer_id ? `${r.reviewer_id.slice(0, 8)}…` : '—')}</span>,
+      render: (_, r) => <span style={{ fontSize: 12 }}>{r.reviewer_name || '未记录姓名'}</span>,
     },
     { title: '批注', key: 'annotations', render: (_, r) => <ReviewAnnotation record={r} /> },
-    { title: '时间', dataIndex: 'decided_at', width: 170, render: (v) => <span style={{ fontSize: 12 }}>{String(v).replace('T', ' ').slice(0, 19)}</span> },
+    { title: '时间', dataIndex: 'decided_at', width: 170, render: (v) => <span style={{ fontSize: 12 }}>{fmtTime(v)}</span> },
   ]
   return <Table rowKey="id" size="small" dataSource={records} columns={columns} pagination={false} />
 }

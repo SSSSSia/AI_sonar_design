@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { Button, Card, Form, Input, Typography, App } from 'antd'
 import type { InputRef } from 'antd'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useLocation } from 'react-router-dom'
 import { login } from '../api/auth'
 import { ApiError } from '../api/client'
 import { useAuthStore } from '../stores/authStore'
@@ -23,6 +23,7 @@ function BrandLine() {
 
 export default function LoginPage() {
   const navigate = useNavigate()
+  const returnTo = useLocation().state?.returnTo
   const { message } = App.useApp()
   const setAuth = useAuthStore((s) => s.setAuth)
   const [submitting, setSubmitting] = useState(false)
@@ -36,7 +37,7 @@ export default function LoginPage() {
       const result = await login(values.username, values.password)
       setAuth(result)
       message.success(`欢迎，${result.displayName || result.username}`)
-      navigate('/', { replace: true })
+      navigate(typeof returnTo === 'string' && /^\/(?![\\/])/.test(returnTo) ? returnTo : '/', { replace: true })
     } catch (e) {
       const msg = e instanceof ApiError ? e.message : '登录失败，请稍后重试'
       setLoginError(msg)

@@ -3,16 +3,19 @@
 import type { Ir3ReferenceUsed } from '../../api/workflow'
 
 const GRADE_LABEL: Record<string, string> = {
+  manual: '人工指定', exact_type: '设备类型匹配',
   type_matched: '标题命中',
   weak_keyword: '关键词匹配',
 }
 
 const SOURCE_LABEL: Record<string, string> = {
+  deterministic_recipe: '配方直接建模',
   fresh_llm: '新生成',
   cache_hit: '缓存命中',
 }
 
 const REASON_LABEL: Record<string, string> = {
+  manual_none: '人工选择不使用模板', db_unavailable: '模板库不可用',
   no_catalog: '无范例索引',
   no_match: '无匹配',
   weak_filtered: '弱匹配未注入',

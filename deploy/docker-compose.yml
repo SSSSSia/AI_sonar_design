@@ -311,6 +311,8 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-}
       LLM_TIMEOUT_S: ${LLM_TIMEOUT_S:-300}
+      SONAR_CONTEXT_TOKENS: ${SONAR_CONTEXT_TOKENS:-32768}
+      SONAR_TOKENIZER_JSON: ${SONAR_TOKENIZER_JSON:-}
       # T13.5 PDF 导出：gotenberg（LibreOffice docx→PDF）转换端点
       DOCGEN_PDF_ENDPOINT: ${DOCGEN_PDF_ENDPOINT:-http://gotenberg:3000}
     ports:
@@ -488,7 +490,7 @@ services:
     command: ["gotenberg", "--api-enable-basic-auth=false", "--api-timeout=120s"]
     ports:
       # 宿主 3010（3000 与前端冲突）；栈内走 http://gotenberg:3000
-      - "${GOTENBERG_PORT:-3010}:3000"
+      - "127.0.0.1:${GOTENBERG_PORT:-3010}:3000"
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/health || exit 1"]
       interval: 15s

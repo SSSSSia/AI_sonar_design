@@ -91,6 +91,17 @@ class NotifyIntegrationTest {
     // ---- tests ----
 
     @org.junit.jupiter.api.Test
+    void allowsCadVersionUpdates() {
+        org.springframework.http.HttpHeaders h = new org.springframework.http.HttpHeaders();
+        h.add("X-User-Id", "reviewer");
+        var body = java.util.Map.of("type", "cad_tune_updated",
+                "payload", java.util.Map.of("state", "version_ready", "ir_version", "2"));
+        var result = rest.postForEntity("/internal/sessions/s1/messages",
+                new org.springframework.http.HttpEntity<>(body, h), String.class);
+        assertThat(result.getStatusCode().is2xxSuccessful()).isTrue();
+    }
+
+    @org.junit.jupiter.api.Test
     void wsConnectWithoutTokenIsRejected(@org.springframework.boot.test.web.server.LocalServerPort int port) {
         CompletableFuture<WebSocket> f = http().newWebSocketBuilder()
                 .buildAsync(URI.create(wsUrl(port, "sess-x", null)), new Listener());

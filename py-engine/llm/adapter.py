@@ -21,6 +21,8 @@ import time
 from typing import Any
 
 import httpx
+from observability import agent_trace
+from llm import route
 from pydantic import BaseModel, SecretStr
 
 from app_config import (
@@ -148,6 +150,9 @@ _store = _ProviderStore(PROVIDER_CACHE_TTL_S)
 
 def active_provider() -> ProviderConfig:
     """当前生效供应商（热切换入口）。无可用供应商时抛错，不静默。"""
+    if route.pinned():
+        return ProviderConfig(name=route.PINNED, base_url=route.ENDPOINT, api_key=route.cloud_key(),
+                              model=route.CHAT_MODEL, timeout_s=LLM_TIMEOUT_S)
     p = _store.active()
     if isinstance(p, _MissingProvider):
         raise RuntimeError("无可用 LLM 供应商：业务库 llm_providers 无 enabled 行且 .env 未配置")
@@ -162,6 +167,48 @@ def reload_providers() -> None:
     cache.invalidate_llm()
 
 
+class IncompleteResponse(RuntimeError):
+    """Chat output must be complete before caching or declaring success."""
+
+
+def _read_stream(response, expected_model: str | None = None) -> str:
+    chunks = []
+    done = stopped = False
+    for line in response.iter_lines():
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload:
+            continue
+        if payload == "[DONE]":
+            done = True
+            break
+        packet = json.loads(payload)
+        if packet.get("error") is not None:
+            raise IncompleteResponse("模型服务返回错误块")
+        if expected_model and packet.get("model", expected_model) != expected_model:
+            raise IncompleteResponse("模型名称与指定路由不一致")
+        choices = packet.get("choices") or []
+        if not choices:  # usage-only block
+            continue
+        choice = choices[0]
+        reason = choice.get("finish_reason")
+        if reason is not None:
+            if reason != "stop":
+                raise IncompleteResponse("输出达到长度限制" if reason == "length" else "模型未正常结束")
+            stopped = True
+        content = (choice.get("delta") or {}).get("content")
+        if content:
+            chunks.append(content)
+    result = "".join(chunks)
+    if not result.strip():
+        raise IncompleteResponse("模型返回空正文")
+    # 旧兼容服务可能只发 [DONE]。固定云路由须看到正常停止标志。
+    if not stopped and (expected_model or not done):
+        raise IncompleteResponse("模型响应提前中断")
+    return result
+
+
 class LlmAdapter:
     """OpenAI 兼容 chat completion 客户端（流式 + L1 缓存边界）。
 
@@ -173,9 +220,12 @@ class LlmAdapter:
     键 = sha256(model+messages+temperature 等 kwargs)，TTL 7d，LLM_CACHE_ENABLED 可关。
     """
 
+    @agent_trace.traced("llm.chat")
     def chat(self, messages: list[dict[str, str]], timeout_s: int | None = None,
-             desensitize_items: list[str] | None = None, **kwargs: Any) -> str:
-        """timeout_s：单次调用超时覆盖（默认用供应商配置）；其余 kwargs 透传请求体。
+             desensitize_items: list[str] | None = None, *, cache_scope: str | None = None,
+             use_cache: bool = True, **kwargs: Any) -> str:
+        """timeout_s 覆盖单次超时。cache_scope 区分采样批次，use_cache 控制本次读写，
+        二者均仅供本地使用，其余 kwargs 透传请求体。
 
         T11.6：出站消息先经 llm/sanitize 键值脱敏（默认开——密钥/token/密码/连接串）；
         供应商失败转移——主供应商重试耗尽后按优先级次高继续（LLM_FAILOVER 缺省开）。
@@ -188,13 +238,22 @@ class LlmAdapter:
         from llm.sanitize import sanitize_messages
         from storage import cache
 
+        fixed = route.pinned()
+        if fixed:
+            # The process-level route covers text only. Refuse rich content
+            # instead of forwarding attachments or nested, unsanitized data.
+            if any(not isinstance(m.get("content"), str) for m in messages):
+                raise RuntimeError("8B 文本路由不发送图片和多模态消息")
+            if not _env_flag("SANITIZE_LLM_CONTENT", "1"):
+                raise RuntimeError("8B 文本路由要求开启出站脱敏")
+            kwargs.update(model=route.CHAT_MODEL, stream=True, enable_thinking=False)
         messages, _hits = sanitize_messages(messages)  # 出站脱敏（缓存键随之基于脱敏后内容）
         desensitizer = make_desensitizer(desensitize_items)
         if desensitizer is not None:
             messages = desensitizer.mask_messages(messages)
 
         cache_key: str | None = None
-        if LLM_CACHE_ENABLED:
+        if LLM_CACHE_ENABLED and use_cache:
             try:
                 provider = active_provider()
                 # 供应商标识入键（T9.6 修订）：mock/换供应商场景跨实例命中旧响应
@@ -204,13 +263,13 @@ class LlmAdapter:
                 provider = None  # 无可用供应商时本次调用本就会失败，跳过缓存
                 tag = ""
             if provider:
-                cache_key = cache.llm_cache_key(tag, messages, kwargs)
+                cache_key = cache.llm_cache_key(tag, messages, kwargs, scope=cache_scope)
                 cached = cache.get_str("llm", cache_key)
-                if cached is not None:
+                if isinstance(cached, str) and cached.strip():
                     return desensitizer.restore(cached) if desensitizer else cached
 
         chain: list = []
-        if _FAILOVER_ENABLED:
+        if _FAILOVER_ENABLED and not fixed:
             chain = [p for p in _store.chain() if not isinstance(p, _MissingProvider)]
         if not chain:
             chain = [active_provider()]
@@ -230,7 +289,7 @@ class LlmAdapter:
         for attempt in range(1, LLM_MAX_RETRIES + 1):
             t0 = time.perf_counter()
             try:
-                chunks: list[str] = []
+                fixed = route.pinned()
                 with httpx.stream(
                     "POST",
                     f"{provider.base_url.rstrip('/')}/chat/completions",
@@ -241,22 +300,13 @@ class LlmAdapter:
                         "stream": True,
                         **kwargs,
                     },
+                    trust_env=not fixed,
                     timeout=httpx.Timeout(connect=30, read=timeout_s or provider.timeout_s, write=30, pool=30),
                 ) as resp:
                     resp.raise_for_status()
-                    for line in resp.iter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        payload = line[len("data:"):].strip()
-                        if payload in ("", "[DONE]"):
-                            continue
-                        choices = json.loads(payload).get("choices") or []
-                        if not choices:  # 部分供应商会发 usage-only 空块
-                            continue
-                        content = choices[0].get("delta", {}).get("content")
-                        if content:
-                            chunks.append(content)
-                result = "".join(chunks)
+                    result = _read_stream(resp, route.CHAT_MODEL if fixed else None)
+                    if fixed and provider.api_key.get_secret_value() in result:
+                        raise IncompleteResponse("模型响应包含身份凭证")
                 _observe_llm_call(provider.name, time.perf_counter() - t0, True)
                 _record_health(provider.name, True)
                 if cache_key and result:
@@ -264,10 +314,12 @@ class LlmAdapter:
                 return result
             except Exception as exc:
                 _observe_llm_call(provider.name, time.perf_counter() - t0, False)
-                last_exc = exc
+                # 云端异常可能包含供应商错误体或敏感请求信息，只转发固定类别。
+                last_exc = (RuntimeError(f"云端请求未完成（{type(exc).__name__}）")
+                            if fixed and not isinstance(exc, IncompleteResponse) else exc)
                 logger.warning(
                     "LLM 调用失败(第 %s/%s 次, provider=%s): %s",
-                    attempt, LLM_MAX_RETRIES, provider.name, exc,
+                    attempt, LLM_MAX_RETRIES, provider.name, last_exc,
                 )
                 # T12.1（P2-6）：退避分级——429/5xx/网络错误指数退避后重试；
                 # 其余 4xx（鉴权/参数类）重试无意义，直接失败进失败转移链。
@@ -298,6 +350,8 @@ def _should_backoff(exc: Exception) -> bool:
     """T12.1（P2-6）：仅显式 4xx 客户端错误（401 鉴权/422 参数等，429 除外）不重试——
     重试无意义且拖慢转移链；429/5xx/网络/未知错误一律指数退避后重试（保持既有
     「transient 可重试」语义，P2-6 只新增节律）。"""
+    if isinstance(exc, IncompleteResponse):
+        return False
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         return status == 429 or status >= 500

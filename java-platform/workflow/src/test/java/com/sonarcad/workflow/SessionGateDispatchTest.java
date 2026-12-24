@@ -6,6 +6,11 @@ import com.sonarcad.workflow.notify.NotifyClient;
 import com.sonarcad.workflow.session.DesignSessionEntity;
 import com.sonarcad.workflow.session.DesignSessionMapper;
 import com.sonarcad.workflow.session.IrSnapshotMapper;
+import com.sonarcad.workflow.session.IrSnapshotEntity;
+import com.sonarcad.workflow.web.SessionController;
+import com.sonarcad.workflow.audit.AuditRecorder;
+import java.time.OffsetDateTime;
+import java.util.List;
 import com.sonarcad.workflow.session.ProjectLookupMapper;
 import com.sonarcad.workflow.session.SessionService;
 import com.sonarcad.workflow.session.UserLookupMapper;
@@ -39,9 +44,8 @@ class SessionGateDispatchTest {
         taskPublisher = mock(TaskPublisher.class);
         projectLookupMapper = mock(ProjectLookupMapper.class);
         kbBaseLookupMapper = mock(com.sonarcad.workflow.session.KbBaseLookupMapper.class);
-        // 真实 NotifyClient：发布为异步 fire-and-forget，测试中连不上只记日志、不影响断言
         service = new SessionService(sessionMapper, irSnapshotMapper, taskPublisher,
-                new NotifyClient("http://127.0.0.1:1"), mock(UserLookupMapper.class),
+                mock(NotifyClient.class), mock(UserLookupMapper.class),
                 projectLookupMapper, kbBaseLookupMapper,
                 mock(com.sonarcad.workflow.session.CadTuneLookupMapper.class),
                 mock(com.sonarcad.workflow.session.ProjectVisibilityMapper.class));
@@ -177,7 +181,7 @@ class SessionGateDispatchTest {
         com.sonarcad.workflow.session.CadTuneLookupMapper cadTuneLookupMapper =
                 mock(com.sonarcad.workflow.session.CadTuneLookupMapper.class);
         service = new SessionService(sessionMapper, irSnapshotMapper, taskPublisher,
-                new NotifyClient("http://127.0.0.1:1"), mock(UserLookupMapper.class),
+                mock(NotifyClient.class), mock(UserLookupMapper.class),
                 projectLookupMapper, kbBaseLookupMapper, cadTuneLookupMapper,
                 mock(com.sonarcad.workflow.session.ProjectVisibilityMapper.class));
         DesignSessionEntity s = session("s1nodash", "paused", "gate2");
@@ -207,7 +211,7 @@ class SessionGateDispatchTest {
         com.sonarcad.workflow.session.CadTuneLookupMapper cadTuneLookupMapper =
                 mock(com.sonarcad.workflow.session.CadTuneLookupMapper.class);
         service = new SessionService(sessionMapper, irSnapshotMapper, taskPublisher,
-                new NotifyClient("http://127.0.0.1:1"), mock(UserLookupMapper.class),
+                mock(NotifyClient.class), mock(UserLookupMapper.class),
                 projectLookupMapper, kbBaseLookupMapper, cadTuneLookupMapper,
                 mock(com.sonarcad.workflow.session.ProjectVisibilityMapper.class));
         DesignSessionEntity s = session("s1", "paused", "gate2");
@@ -230,59 +234,65 @@ class SessionGateDispatchTest {
         return s;
     }
 
+    private static IrSnapshotEntity head(int n) {
+        IrSnapshotEntity row = new IrSnapshotEntity();
+        row.setId("snapshot" + n);
+        row.setIrType("IR" + n);
+        row.setVersion(n + 1);
+        org.springframework.test.util.ReflectionTestUtils.setField(row, "createdAt",
+                OffsetDateTime.parse("2026-12-01T10:00:00Z").plusMinutes(n));
+        row.setCreatedBy("A" + n);
+        return row;
+    }
+
+    private void ready(String status, String stage, IrSnapshotEntity... rows) {
+        when(sessionMapper.selectById("s1")).thenReturn(session("s1", status, stage));
+        when(sessionMapper.update(any(), any())).thenReturn(1);
+        when(irSnapshotMapper.latestHeads("s1")).thenReturn(List.of(rows));
+    }
+
     @Test
     void stageDoneAfterA2PausesGate1() {
-        when(sessionMapper.selectById("s1")).thenReturn(session("s1", "running", "A2"));
-        when(sessionMapper.update(any(), any())).thenReturn(1);
-        when(sessionMapper.selectById("s1")).thenReturn(session("s1", "running", "A2"));
-
-        service.fireEvent("s1", PipelineEvent.STAGE_DONE);
-
-        ArgumentCaptor<DesignSessionEntity> patch = ArgumentCaptor.forClass(DesignSessionEntity.class);
-        verify(sessionMapper).update(patch.capture(), any());
-        assertEquals(PipelineStatus.paused.name(), patch.getValue().getPipelineStatus());
-        assertEquals("gate1", patch.getValue().getCurrentStage());
-        verify(taskPublisher, never()).publishA3Task(any());
+        ready("running", "A2", head(1), head(2));
+        var out = service.finishStage("s1", "A2", 3, false);
+        assertEquals(PipelineStatus.paused.name(), out.getPipelineStatus());
+        assertEquals("gate1", out.getCurrentStage());
+        verifyNoInteractions(taskPublisher);
     }
 
     @Test
     void stageDoneAfterA4PausesGate2() {
-        when(sessionMapper.selectById("s1")).thenReturn(session("s1", "running", "A4"));
-        when(sessionMapper.update(any(), any())).thenReturn(1);
-
-        service.fireEvent("s1", PipelineEvent.STAGE_DONE);
-
-        ArgumentCaptor<DesignSessionEntity> patch = ArgumentCaptor.forClass(DesignSessionEntity.class);
-        verify(sessionMapper).update(patch.capture(), any());
-        assertEquals(PipelineStatus.paused.name(), patch.getValue().getPipelineStatus());
-        assertEquals("gate2", patch.getValue().getCurrentStage());
+        ready("running", "A4", head(2), head(3), head(4));
+        when(irSnapshotMapper.authorizedModelInput("s1", "snapshot2")).thenReturn(true);
+        var out = service.finishStage("s1", "A4", 5, false);
+        assertEquals(PipelineStatus.paused.name(), out.getPipelineStatus());
+        assertEquals("gate2", out.getCurrentStage());
+        verifyNoInteractions(taskPublisher);
     }
 
     @Test
     void stageDoneAfterA3DispatchesA4() {
-        when(sessionMapper.selectById("s1")).thenReturn(session("s1", "running", "A3"));
-
-        service.fireEvent("s1", PipelineEvent.STAGE_DONE);
-
-        verify(taskPublisher).publishA4Task("s1");
-        verify(sessionMapper, never()).update(any(), any());
+        ready("running", "A3", head(2), head(3));
+        when(irSnapshotMapper.authorizedModelInput("s1", "snapshot2")).thenReturn(true);
+        assertEquals("A4", service.finishStage("s1", "A3", 4, false).getCurrentStage());
+        var order = inOrder(sessionMapper, irSnapshotMapper, taskPublisher);
+        order.verify(sessionMapper).lockForDecision("s1");
+        order.verify(irSnapshotMapper).latestHeads("s1");
+        order.verify(sessionMapper).update(any(), any());
+        order.verify(taskPublisher).publishA4Task("s1");
     }
 
     @Test
     void stageDoneAfterA1DispatchesA2() {
-        when(sessionMapper.selectById("s1")).thenReturn(session("s1", "running", "A1"));
-
-        service.fireEvent("s1", PipelineEvent.STAGE_DONE);
-
+        ready("running", "A1", head(0), head(1));
+        assertEquals("A2", service.finishStage("s1", "A1", 2, false).getCurrentStage());
         verify(taskPublisher).publishA2Task("s1");
     }
 
     @Test
     void pauseIdempotentWhenAlreadyAtGate() {
-        // T10.2 压测返修：broker 抖动重投致 STAGE_DONE 重复回调——已在 gate1 暂停时幂等返回，不再 409
-        when(sessionMapper.selectById("s1")).thenReturn(session("s1", "paused", "gate1"));
-
-        DesignSessionEntity out = service.fireEvent("s1", PipelineEvent.STAGE_DONE);
+        ready("paused", "gate1", head(1), head(2));
+        var out = service.finishStage("s1", "A2", 3, false);
         assertEquals("paused", out.getPipelineStatus());
         assertEquals("gate1", out.getCurrentStage());
         verify(sessionMapper, never()).update(any(), any());
@@ -290,14 +300,110 @@ class SessionGateDispatchTest {
 
     @Test
     void pauseSelfHealsFromOverwrittenStage() {
-        // 重投的 A2 用 update_stage 把 current_stage 写回 A2（paused+A2）——重挂闸门自愈而非 409 卡死
-        when(sessionMapper.selectById("s1")).thenReturn(session("s1", "paused", "A2"));
-        when(sessionMapper.update(any(), any())).thenReturn(1);
-
-        DesignSessionEntity out = service.fireEvent("s1", PipelineEvent.STAGE_DONE);
+        ready("paused", "A2", head(1), head(2));
+        var out = service.finishStage("s1", "A2", 3, false);
         assertEquals("paused", out.getPipelineStatus());
         assertEquals("gate1", out.getCurrentStage());
-        verify(taskPublisher, never()).publishA2Task(any());
+        verifyNoInteractions(taskPublisher);
+    }
+
+    @Test
+    void lostCallbackRecoveredOnceWithLateCallbackAndDuplicateClick() {
+        ready("running", "A3", head(2), head(3));
+        when(irSnapshotMapper.authorizedModelInput("s1", "snapshot2")).thenReturn(true);
+        var controller = new SessionController(service, null, mock(AuditRecorder.class), null, null);
+        var req = new SessionController.ReconcileRequest("A3", 4);
+        var result = controller.reconcile("s1", req, "u", "admin").data();
+        assertEquals("A4", result.getCurrentStage());
+        var late = new SessionController.FireEventRequest("STAGE_DONE", "A3", 4);
+        assertEquals("A4", controller.fireEvent("s1", late, "u", "admin").data().getCurrentStage());
+        assertThrows(ResponseStatusException.class, () -> controller.reconcile("s1", req, "u", "admin"));
+        verify(taskPublisher, times(1)).publishA4Task("s1");
+        verifyNoMoreInteractions(taskPublisher);
+        verify(sessionMapper, times(1)).update(any(), any());
+    }
+
+    @Test
+    void staleAndUnversionedResultsAreNotForwarded() {
+        ready("running", "A2", head(1), head(2));
+        assertThrows(ResponseStatusException.class, () -> service.finishStage("s1", "A2", null, false));
+        assertThrows(ResponseStatusException.class, () -> service.finishStage("s1", "A2", 2, true));
+        assertThrows(ResponseStatusException.class, () -> service.finishStage("s1", "A4", 5, true));
+        assertThrows(ResponseStatusException.class, () -> service.finishStage("s1", "A5", 6, true));
+        assertThrows(ResponseStatusException.class, () -> service.fireEvent("s1", PipelineEvent.STAGE_DONE));
+        var ctrl = new SessionController(service, null, mock(AuditRecorder.class), null, null);
+        var legacy = new SessionController.FireEventRequest("STAGE_DONE", null, null);
+        assertThrows(ResponseStatusException.class, () -> ctrl.fireEvent("s1", legacy, "u", "admin"));
+        verify(sessionMapper, never()).update(any(), any());
+        verifyNoInteractions(taskPublisher);
+    }
+
+    @Test
+    void noVersionRecoveryWhenSourceOrOutputInvalidOrDownstreamExists() {
+        var invalid = head(1);
+        invalid.setInvalidatedAt(OffsetDateTime.now());
+        var userEdited = head(2);
+        userEdited.setCreatedBy("user");
+        var stale = head(2);
+        org.springframework.test.util.ReflectionTestUtils.setField(stale, "createdAt",
+                head(1).getCreatedAt().minusMinutes(1));
+        for (var rows : List.of(List.of(head(1)), List.of(head(1), userEdited),
+                List.of(invalid, head(2)), List.of(head(1), stale),
+                List.of(head(1), head(2), head(3)))) {
+            ready("running", "A2", rows.toArray(IrSnapshotEntity[]::new));
+            assertThrows(ResponseStatusException.class, () -> service.finishStage("s1", "A2", 3, true));
+        }
+        verify(sessionMapper, never()).update(any(), any());
+        verifyNoInteractions(taskPublisher);
+    }
+
+    @Test
+    void noRetryOrBypassOfGateThroughReconciliation() {
+        for (String status : List.of("failed", "pending", "paused", "completed", "running")) {
+            ready(status, "A3", head(2), head(3));  // 无当前 IR2 的审批，running 也必须拒绝
+            assertThrows(ResponseStatusException.class, () -> service.finishStage("s1", "A3", 4, true));
+        }
+        for (String gate : List.of("gate1", "gate2")) {
+            ready("paused", gate, head(2), head(3));
+            assertThrows(ResponseStatusException.class, () -> service.finishStage("s1", "A3", 4, true));
+            assertThrows(ResponseStatusException.class, () -> service.fireEvent("s1", PipelineEvent.RESUME));
+            assertEquals(java.util.Set.of(), service.allowedEvents("s1").get("events"));
+        }
+        verify(sessionMapper, never()).update(any(), any());
+        verifyNoInteractions(taskPublisher);
+    }
+
+    @Test
+    void forwardEditAndRevalidationReturnToReviewOnly() {
+        var edited = head(2);
+        edited.setCreatedBy("e1_forward");
+        ready("paused", "A3", edited, head(3));
+        var forward = service.finishStage("s1", "A3", 4, true);
+        assertEquals("paused", forward.getPipelineStatus());
+        assertEquals("A4", forward.getCurrentStage());
+        ready("paused", "A4", edited, head(3), head(4));
+        assertEquals("gate2", service.finishStage("s1", "A4", 5, true).getCurrentStage());
+        verify(taskPublisher).publishA4Task("s1");
+        verifyNoMoreInteractions(taskPublisher);
+    }
+
+    @Test
+    void concurrentClaimLosesWithoutDispatch() {
+        ready("running", "A1", head(0), head(1));
+        when(sessionMapper.update(any(), any())).thenReturn(0);
+        assertThrows(ResponseStatusException.class, () -> service.finishStage("s1", "A1", 2, true));
+        verifyNoInteractions(taskPublisher);
+    }
+
+    @Test
+    void publishFailurePropagatesForTransactionRollback() throws Exception {
+        ready("running", "A1", head(0), head(1));
+        doThrow(new IllegalStateException("broker down")).when(taskPublisher).publishA2Task("s1");
+        assertThrows(IllegalStateException.class, () -> service.finishStage("s1", "A1", 2, true));
+        assertTrue(SessionService.class.getMethod("finishStage", String.class, String.class,
+                Integer.class, boolean.class).isAnnotationPresent(
+                        org.springframework.transaction.annotation.Transactional.class));
+        verify(taskPublisher, times(1)).publishA2Task("s1");
     }
 
     @Test
@@ -314,5 +420,16 @@ class SessionGateDispatchTest {
         verify(sessionMapper).update(patch.capture(), any());
         assertEquals("A1", patch.getValue().getCurrentStage());
         verify(taskPublisher).publishA1Task("s1");
+    }
+    @Test
+    void retryOfRejectedModelKeepsReviewId() {
+        when(sessionMapper.selectById("s1")).thenReturn(session("s1", "failed", "A3"));
+        when(sessionMapper.update(any(), any())).thenReturn(1);
+        when(sessionMapper.pendingRework("s1", "A3", "IR2", "IR3")).thenReturn("r1");
+
+        service.fireEvent("s1", PipelineEvent.RETRY);
+
+        verify(taskPublisher).publishRework("s1", "A3", "r1");
+        verify(taskPublisher, never()).publishA3Task("s1");
     }
 }

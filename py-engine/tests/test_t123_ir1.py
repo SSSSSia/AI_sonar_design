@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
-"""T12.3 单测：IR1 人工核对修订（编辑窗口守卫/追加版本/重派 A2）。存储层 monkeypatch。"""
+"""T12.3 单测：IR1 人工核对修订（编辑窗口守卫/追加版本/重派 A2）。本地内存库验证事务；不模拟 PG 的锁等待。"""
 
+import json
+import sqlite3
 import sys
+from contextlib import closing
+from unittest.mock import Mock
 from pathlib import Path
 
 import pytest
@@ -10,7 +14,10 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 ADMIN = {"X-User-Id": "a", "X-User-Roles": "admin"}
+URL = "/api/v1/cad/sessions/s-1/irs/IR1/revisions"
 BODY = {
+    "expected_ir1_version": 1,
+    "expected_ir2_version": 1,
     "objectives": [{"dimension": "声阵规模", "value": 24, "explicit": True},
                    {"dimension": "工作深度", "value": 300, "explicit": True}],
     "missing_items": ["频段未明确"],
@@ -25,68 +32,164 @@ def client():
     return TestClient(app)
 
 
+class _Cursor(sqlite3.Cursor):
+    """保留生产 SQL，适配 psycopg 参数、jsonb 读取及 SQLite 缺失的行锁语法。"""
+
+    def execute(self, sql, args=()):
+        if "SELECT pipeline_status" in sql:
+            assert "FOR UPDATE" in sql
+            self.connection.execute("BEGIN IMMEDIATE")
+        return super().execute(sql.replace("%s", "?").replace("FOR UPDATE", ""), args)
+
+    def fetchone(self):
+        row = super().fetchone()
+        if row and self.description[-1][0] == "content":
+            return row[0], json.loads(row[1])
+        return row
+
+
+class _Connection(sqlite3.Connection):
+    def cursor(self):
+        return closing(super().cursor(_Cursor))
+
+
 @pytest.fixture()
-def patched(monkeypatch):
-    from api import cad as cad_mod
+def db(monkeypatch):
+    from storage import ir_store
+    from worker import tasks
+
+    db = sqlite3.connect(":memory:", factory=_Connection, check_same_thread=False)
+    db.executescript("""
+        CREATE TABLE design_sessions (id TEXT PRIMARY KEY, pipeline_status TEXT, current_stage TEXT, updated_at TEXT);
+        CREATE TABLE ir_snapshots (session_id TEXT, ir_type TEXT, version INTEGER, schema_version TEXT, content TEXT,
+                                   created_by TEXT, invalidated_at TEXT, UNIQUE(session_id, ir_type, version));
+        INSERT INTO design_sessions VALUES ('s-1','paused','gate1',NULL);
+        """)
+    old = {"objectives": [{"dimension": "声阵规模", "value": 16, "explicit": False}],
+           "missing_items": ["口径未给出"], "sub_queries": ["q1", "q2", "q3", "q4"], "retrieved_context": []}
+    db.executemany("INSERT INTO ir_snapshots VALUES ('s-1',?,1,'v1',?,'worker',NULL)",
+                   [(t, json.dumps(old) if t == "IR1" else "{}") for t in ("IR1","IR2","IR3","IR4","IR5")])
+    db.commit()
+    monkeypatch.setattr(ir_store, "_connect", lambda: db)
+
+    def observe_committed(sid):
+        assert sid == "s-1" and not db.in_transaction
+        assert _state(db) == ("running", "A2")
+        assert not db.execute("SELECT 1 FROM ir_snapshots WHERE ir_type='IR2' AND invalidated_at IS NULL").fetchone()
+
+    db.enqueue = Mock(side_effect=observe_committed)
+    monkeypatch.setattr(tasks.a2_task, "delay", db.enqueue)
+    with closing(db):
+        yield db
+
+
+def _state(db):
+    return db.execute("SELECT pipeline_status, current_stage FROM design_sessions").fetchone()
+
+
+def _check_unchanged(db):
+    db.enqueue.assert_not_called()
+    assert db.execute("SELECT COUNT(*) FROM ir_snapshots WHERE invalidated_at IS NULL").fetchone()[0] == 5
+    assert db.execute("SELECT COUNT(*) FROM ir_snapshots").fetchone()[0] == 5
+
+
+def test_revise_once_after_commit(client, db):
+    r = client.post(URL, headers=ADMIN, json=BODY)
+    assert r.status_code == 200, r.text
+    assert r.json() == dict(ir1_version=2, a2_redispatched=True, objectives=2,
+                            invalidated=["IR2", "IR3", "IR4", "IR5"])
+    rows = db.execute("SELECT content, created_by FROM ir_snapshots WHERE ir_type='IR1' ORDER BY version").fetchall()
+    assert json.loads(rows[0][0])["objectives"][0]["value"] == 16
+    assert rows[1][1] == "user"
+    assert json.loads(rows[1][0]) == {**json.loads(rows[0][0]), "objectives": BODY["objectives"],
+                                      "missing_items": BODY["missing_items"]}
+    assert client.post(URL, headers=ADMIN, json=BODY).status_code == 409
+    db.enqueue.assert_called_once_with("s-1")
+
+
+@pytest.mark.parametrize("status,stage", [("running", "A1"), ("paused", "gate2"), ("completed", "A5"),
+                                          ("running", "A2"), ("running", "A3"), ("failed", "A2")])
+def test_revise_window_guards(client, db, status, stage):
+    with db:
+        db.execute("UPDATE design_sessions SET pipeline_status=?, current_stage=?", (status, stage))
+    assert client.post(URL, headers=ADMIN, json=BODY).status_code == 409
+    _check_unchanged(db)
+
+
+@pytest.mark.parametrize("field", ["expected_ir1_version", "expected_ir2_version"])
+def test_revise_checks_both_versions(client, db, field):
+    for value, code in [(2, 409), (None, 409), (True, 422), (0, 422), ("1", 422)]:
+        assert client.post(URL, headers=ADMIN, json={**BODY, field: value}).status_code == code
+    _check_unchanged(db)
+
+
+def test_legacy_revision_cannot_be_replayed_after_new_gate(client, db):
+    legacy = {k: v for k, v in BODY.items() if not k.startswith("expected_")}
+    assert client.post(URL, headers=ADMIN, json=legacy).status_code == 200
+    with db:
+        db.execute("INSERT INTO ir_snapshots VALUES ('s-1','IR2',2,'v1','{}','A2',NULL)")
+        db.execute("UPDATE design_sessions SET pipeline_status='paused', current_stage='gate1'")
+    for stale in [legacy, BODY, {**BODY, "expected_ir1_version": 2}, {**BODY, "expected_ir2_version": 2}]:
+        assert client.post(URL, headers=ADMIN, json=stale).status_code == 409
+    db.enqueue.assert_called_once_with("s-1")
+    fresh = {**BODY, "expected_ir1_version": 2, "expected_ir2_version": 2}
+    assert client.post(URL, headers=ADMIN, json=fresh).json()["ir1_version"] == 3
+
+
+@pytest.mark.parametrize("ir_type", ["IR1", "IR2"])
+def test_invalidated_version_is_not_a_valid_input(client, db, ir_type):
+    with db:
+        db.execute("UPDATE ir_snapshots SET invalidated_at=CURRENT_TIMESTAMP WHERE ir_type=?", (ir_type,))
+    assert client.post(URL, headers=ADMIN, json=BODY).status_code == 409
+    db.enqueue.assert_not_called()
+
+
+def test_revise_empty_objectives_rejected(client, db):
+    for items in ([], [{"dimension": " ", "value": "x"}]):
+        assert client.post(URL, headers=ADMIN, json={**BODY, "objectives": items}).status_code == 400
+    _check_unchanged(db)
+
+
+def test_final_write_failure_rolls_back_revision_and_invalidations(client, db):
+    db.executescript("""CREATE TRIGGER abort_stage BEFORE UPDATE ON design_sessions
+                        BEGIN SELECT RAISE(ABORT,'stop'); END;""")
+    with pytest.raises(sqlite3.IntegrityError, match="stop"):
+        client.post(URL, headers=ADMIN, json=BODY)
+    assert _state(db) == ("paused", "gate1")
+    _check_unchanged(db)
+
+
+def test_failed_dispatch_keeps_revision_retryable(client, db):
+    db.enqueue.side_effect = RuntimeError("broker details")
+    res = client.post(URL, headers=ADMIN, json=BODY)
+    assert res.status_code == 503 and "broker details" not in res.text and "请勿重复提交" in res.text
+    assert _state(db) == ("failed", "A2")
+    assert db.execute("SELECT MAX(version) FROM ir_snapshots WHERE ir_type='IR1'").fetchone()[0] == 2
+    assert client.post(URL, headers=ADMIN, json=BODY).status_code == 409
+    db.enqueue.assert_called_once_with("s-1")
+
+
+def test_late_dispatch_failure_ignores_new_revision_or_completed_job(client, db):
     from storage import ir_store
 
-    state = {
-        "session": {"id": "s-1", "pipeline_status": "paused", "current_stage": "gate1"},
-        "ir1": {"objectives": [{"dimension": "声阵规模", "value": 16, "explicit": False}],
-                "missing_items": ["频段未明确", "口径未给出"],
-                "sub_queries": ["q1", "q2", "q3", "q4"], "retrieved_context": []},
-        "dispatched": [],
-        "invalidated": [],
-        "saved": [],
-    }
-    monkeypatch.setattr(ir_store, "get_session", lambda sid: state["session"])
-    monkeypatch.setattr(ir_store, "get_latest_snapshot",
-                        lambda sid, t: state["ir1"] if t == "IR1" else None)
-    monkeypatch.setattr(ir_store, "save_snapshot",
-                        lambda sid, t, c, created_by: state["saved"].append((t, c, created_by)) or 3)
-    monkeypatch.setattr(ir_store, "mark_invalidated",
-                        lambda sid, types: state["invalidated"].extend(types) or types)
-
-    class _A2:
-        @staticmethod
-        def delay(sid):
-            state["dispatched"].append(("a2", sid))
-
-    import worker.tasks as tasks_mod
-
-    monkeypatch.setattr(tasks_mod, "a2_task", _A2)
-    return state
+    assert client.post(URL, headers=ADMIN, json=BODY).status_code == 200
+    assert not ir_store.fail_ir1_dispatch("s-1", 1)
+    with db:
+        db.execute("INSERT INTO ir_snapshots VALUES ('s-1','IR2',2,'v1','{}','A2',NULL)")
+    assert not ir_store.fail_ir1_dispatch("s-1", 2)
+    assert _state(db) == ("running", "A2")
 
 
-def test_revise_happy_path(client, patched):
-    r = client.post("/api/v1/cad/sessions/s-1/irs/IR1/revisions", headers=ADMIN, json=BODY)
+def test_revision_preserves_server_candidate_even_when_value_edited(client, db):
+    previous = {"parameters": [{"id": "P-009", "name": "工作深度", "source_type": "case",
+                                "source_ref": "DOC01", "value": 280, "unit": "m"}]}
+    db.execute("UPDATE ir_snapshots SET content=? WHERE ir_type='IR2'", (json.dumps(previous),))
+    db.commit()
+    r = client.post(URL, headers=ADMIN, json={**BODY, "missing_items":["工作深度","工作深度的试验依据"]})
     assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["ir1_version"] == 3 and body["a2_redispatched"] is True
-    assert body["invalidated"] == ["IR2", "IR3", "IR4", "IR5"]
-    assert patched["dispatched"] == [("a2", "s-1")]
-    t, content, created_by = patched["saved"][-1]
-    assert t == "IR1" and created_by == "user"
-    assert all(o["explicit"] is True for o in content["objectives"])  # 人工修订视为显式
-    assert content["sub_queries"] == ["q1", "q2", "q3", "q4"]  # 未修订字段保留
-
-
-def test_revise_window_guards(client, patched):
-    for status, stage in (("running", "A1"), ("paused", "gate2"), ("completed", "A5"),
-                          ("running", "A3")):
-        patched["session"] = {"id": "s-1", "pipeline_status": status, "current_stage": stage}
-        r = client.post("/api/v1/cad/sessions/s-1/irs/IR1/revisions", headers=ADMIN, json=BODY)
-        assert r.status_code == 409, f"{status}@{stage} 应不可编辑"
-    # 窗口内两态可编辑
-    patched["session"] = {"id": "s-1", "pipeline_status": "running", "current_stage": "A2"}
-    assert client.post("/api/v1/cad/sessions/s-1/irs/IR1/revisions",
-                       headers=ADMIN, json=BODY).status_code == 200
-    patched["session"] = {"id": "s-1", "pipeline_status": "paused", "current_stage": "gate1"}
-    assert client.post("/api/v1/cad/sessions/s-1/irs/IR1/revisions",
-                       headers=ADMIN, json=BODY).status_code == 200
-
-
-def test_revise_empty_objectives_rejected(client, patched):
-    r = client.post("/api/v1/cad/sessions/s-1/irs/IR1/revisions", headers=ADMIN,
-                    json={**BODY, "objectives": []})
-    assert r.status_code == 400
+    row = db.execute("SELECT content FROM ir_snapshots WHERE ir_type='IR1' AND version=2").fetchone()
+    ir1 = json.loads(row[0])
+    assert ir1["parameter_confirmations"] == [
+        dict(dimension="工作深度", version=1, param_id="P-009", source_ref="DOC01", value="280", unit="m")]
+    assert ir1["objectives"][1]["value"] == 300
+    assert ir1["missing_items"] == ["工作深度的试验依据"]

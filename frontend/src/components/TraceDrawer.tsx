@@ -1,8 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
-import { Alert, Button, Drawer, Space, Spin, Timeline, Typography } from 'antd'
+import { Alert, Button, Drawer, Spin, Timeline, Typography } from 'antd'
 import { getTrace, type Ir2Param, type TraceChain, type TraceStep } from '../api/workflow'
-import { fmtTime } from '../lib/stageLabel'
-import { SOURCE_CN, SourceBadge, ConfidenceBadge } from './sourceMeta'
+import { joinValueUnit, parseKbRef } from './ParamTable'
+import { fmtTime, checkLabel, stageLabel } from '../lib/stageLabel'
+import { SOURCE_CN, sourceDetail, SourceBadge, ConfidenceBadge } from './sourceMeta'
 
 const ACTION_LABEL: Record<string, string> = {
   parse: '解析', retrieve: '检索', derive: '推导', compute: '计算', generate: '生成',
@@ -21,13 +22,13 @@ function payloadToText(p: Record<string, unknown>): string {
   const unit = typeof p.unit === 'string' && p.unit !== '-' ? ` ${p.unit}` : ''
   const value = p.value !== undefined ? String(p.value) : ''
 
-  // A2 derive：参数取值 + 来源类型（带指向）+ 置信度 + 推导依据
+  // 工程解释与技术标识分开呈现。
   if (name || value) {
     lines.push(`参数 ${name || '？'}${value ? ` = ${value}${unit}` : ''}`)
   }
   if (p.source_type) {
-    const cn = SOURCE_CN[p.source_type as string] ?? String(p.source_type)
-    lines.push(`来源：${cn}${typeof p.source_ref === 'string' && p.source_ref ? `（${p.source_ref}）` : ''}`)
+    const cn = sourceDetail(p.source_type,p.source_ref) ?? SOURCE_CN[p.source_type as string] ?? String(p.source_type)
+    lines.push(`来源：${cn}`)
   }
   if (p.confidence) lines.push(`置信度：${CONF_CN[p.confidence as string] ?? p.confidence}`)
   if (typeof p.derivation === 'string' && p.derivation) lines.push(`推导依据：${p.derivation}`)
@@ -39,11 +40,11 @@ function payloadToText(p: Record<string, unknown>): string {
 
   // A4 validate：校验项 + 级别 + 消息 + 建议
   if (p.constraint_id) {
-    lines.push(`合规校验 ${p.constraint_id}：${SEV_CN[p.severity as string] ?? p.severity ?? '—'}`)
+    lines.push(`合规校验 ${checkLabel(String(p.constraint_id))}：${SEV_CN[p.severity as string] ?? p.severity ?? '—'}`)
   }
   if (typeof p.message === 'string' && p.message) lines.push(p.message)
   if (typeof p.suggestion === 'string' && p.suggestion) {
-    lines.push(`建议：${p.suggestion.startsWith('back_to_') ? p.suggestion.replace('back_to_', '回退 ') : p.suggestion}`)
+    lines.push(`建议：${p.suggestion.startsWith('back_to_') ? '回退至' + stageLabel(p.suggestion.slice(8)).replace(/^A\d+\s*/, '') : p.suggestion}`)
   }
 
   // A5 assign：知识候选
@@ -59,9 +60,7 @@ function payloadToText(p: Record<string, unknown>): string {
   if (Array.isArray(p.retrieved) && p.retrieved.length > 0) lines.push(`命中知识 ${p.retrieved.length} 条`)
 
   if (lines.length > 0) return lines.join('\n')
-  // 未识别的步骤类型：如实给出技术兜底，但明确标注这不是给人读的内容
-  const json = JSON.stringify(p, null, 1)
-  return `（未识别的步骤类型，原始数据如下）\n${json.length > 400 ? `${json.slice(0, 400)}…` : json}`
+  return '此步骤未提供设计说明。'
 }
 
 /** 溯源反查抽屉：参数行点击 → trace 链（IR0 原文 → A1 检索引用 → A2 推导 → A4 复核）。 */
@@ -78,22 +77,22 @@ export function TraceDrawer({ param, onClose }: { param: Ir2Param | null; onClos
       open={!!param}
       onClose={onClose}
       width={460}
-      title={<Space><span>溯源链</span><Typography.Text code style={{ fontSize: 12 }}>{param?.trace_id}</Typography.Text></Space>}
+      title="取值依据"
       destroyOnClose
     >
       {param && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>参数</Typography.Text>
-            <div><b>{param.id} {param.name}</b> = {String(param.value)} {param.unit && param.unit !== '-' ? param.unit : ''}</div>
+            <div><b>{param.name}</b> · {String(param.value ?? '').trim() ? joinValueUnit(param.value, param.unit) : '待核对'}</div>
             <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-              <SourceBadge type={param.source_type} />
+              <SourceBadge type={param.source_type} sourceRef={param.source_ref} />
               {param.confidence && <ConfidenceBadge value={param.confidence} />}
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>{param.source_ref}</Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>{parseKbRef(param.source_ref) ? param.source_ref : ''}</Typography.Text>
             </div>
             {typeof param.derivation === 'string' && param.derivation && (
               <Typography.Paragraph
-                type="secondary" style={{ fontSize: 11.5, marginTop: 6, marginBottom: 0 }}
+                type="secondary" style={{ fontSize: 14, marginTop: 6, marginBottom: 0 }}
                 ellipsis={{ rows: 2, expandable: true, symbol: '展开推导依据' }}
               >
                 {param.derivation}
@@ -102,8 +101,14 @@ export function TraceDrawer({ param, onClose }: { param: Ir2Param | null; onClos
           </div>
 
           {isLoading && <Spin />}
-          {error && <Alert type="warning" showIcon message="溯源链暂不可用" description={String(error)} />}
+          {error && <Alert type="warning" showIcon message="溯源链暂不可用" description="请稍后重新打开核对。" />}
           {data && <TraceSteps chain={data} />}
+          <details style={{ color:'var(--text-2)', overflowWrap:'anywhere', fontSize:12 }}>
+            <summary style={{ cursor:'pointer' }}>技术标识</summary>
+            <div>参数 · {param.id}</div>
+            {param.trace_id && <div>溯源记录 · {param.trace_id}</div>}
+            {param.source_ref && <div>原始引用 · {param.source_ref}</div>}
+          </details>
         </div>
       )}
     </Drawer>
@@ -111,8 +116,8 @@ export function TraceDrawer({ param, onClose }: { param: Ir2Param | null; onClos
 }
 
 function stepTitle(s: TraceStep): string {
-  const actor = s.actor === 'a1' ? 'A1 需求解析' : s.actor === 'a2' ? 'A2 方案生成'
-    : s.actor === 'a4' ? 'A4 合规校验' : s.actor === 'a5' ? 'A5 知识沉淀' : s.actor === 'review' ? '人工审阅' : s.actor
+  const actor = s.actor === 'a1' ? '需求解析' : s.actor === 'a2' ? '方案生成'
+    : s.actor === 'a4' ? '合规校验' : s.actor === 'a5' ? '知识沉淀' : s.actor === 'review' ? '人工审阅' : s.actor === 'a3' ? '模型构建' : '处理记录'
   return `${actor} · ${ACTION_LABEL[s.action] ?? s.action}`
 }
 
@@ -125,7 +130,7 @@ function TraceSteps({ chain }: { chain: TraceChain }) {
           ? [{
               color: 'blue',
               children: (
-                <StepBox title="IR0 需求原文" box={String(ctx.ir0_raw_text).slice(0, 220)} />
+                <StepBox title="需求原文" box={String(ctx.ir0_raw_text).slice(0, 220)} />
               ),
             }]
           : []),
@@ -139,14 +144,7 @@ function TraceSteps({ chain }: { chain: TraceChain }) {
             />
           ),
         })),
-        {
-          color: 'gray',
-          children: (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              快照是权威出处，链路可随时重建（GET /api/v1/trace/{'{trace_id}'}）
-            </Typography.Text>
-          ),
-        },
+
       ]}
     />
   )

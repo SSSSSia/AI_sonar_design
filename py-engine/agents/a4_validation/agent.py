@@ -33,6 +33,7 @@ from typing import Any
 
 from agents.a3_cad.geometry_link import UNIT_TO_MM
 from agents.a4_validation import semantics
+from solver import units
 from app_config import CAD_GEO_NUM_TOL_PCT, SEMANTIC_TOL_PCT
 from ir_contract import validate_ir
 from solver import deps, intervals, recompute, standards
@@ -66,10 +67,47 @@ class A4Agent:
         cov: dict[str, int] = {"applicable": 0, "checked": 0}
 
         issues: list[dict[str, Any]] = []
-        issues += self._check_formula(params, stats, cov)
+        from solver.parameter_policy import READY, LABELS, state, states
+        flags = states(params)
+        active = [p for p, flag in zip(params, flags) if flag in READY]
+        # 旧快照和手工输入可能没有配套的审阅记录。每个缺项仅提示一次，
+        # 保留所有相关参数 ID，缺值本身不构成一次可判定的公式或标准检查。
+        missing: dict[str, list[str]] = {}
+        missing_formulas: set[str] = set()
+        for p, flag in zip(params, flags):
+            if flag == "missing":
+                # Historical display-only rows can carry a parameter ID without a name.
+                name = str(p.get("name") or p.get("id") or "未命名参数").strip()
+                missing.setdefault(name, []).append(p["id"])
+                if p.get("source_type") == "formula":
+                    missing_formulas.add(name)
+            elif flag not in READY:
+                issues.append(_issue("CHK-PARAM-PENDING", "unverified",
+                                     f"「{p['name']}」{LABELS[flag]}，未作为本次计算及建模输入。", [p["id"]]))
+        issues += self._check_formula(active, stats, cov)
         issues += self._check_case(params)
-        issues += self._check_standard(params, stats, cov)
-        issues += self._check_estimated(params)
+        for review in ir2.get("parameter_reviews", []):
+            name = review["name"].strip()
+            related = missing.pop(name, [])
+            candidates = review.get("candidates") or []
+            if review["reason"] == "conflict":
+                reason = "候选值冲突"
+            elif (related or candidates) and all(state(c) == "missing" for c in candidates):
+                reason = "缺少设计条件"
+            elif any(c.get("source_ref") or c.get("quote") for c in candidates):
+                reason = "文献候选值尚未核实"
+            else:
+                reason = "候选值缺少可核对的依据"
+            issues.append(_issue(
+                "CHK-PARAM-REVIEW", "unverified",
+                f"「{name}」{reason}，请在需求中明确取值并重新生成方案。", related))
+        for name, ids in missing.items():
+            reason = ("缺少公式结果，未执行复算，请补全输入并重新计算。"
+                      if name in missing_formulas else "缺少设计条件，未用于计算或建模，请补充取值。")
+            issues.append(_issue("CHK-PARAM-PENDING", "unverified", f"「{name}」{reason}", ids))
+        issues += self._check_standard(active, stats, cov)
+        # 缺值占位行留给参数审阅，不能把它们统计为已有估算值。
+        issues += self._check_estimated([p for p, flag in zip(params, flags) if flag != "missing"])
         issues += self._check_geometry(ir2, ir3 or {}, stats, cov)
         issues += self._check_semantic(ir2, ir3 or {}, stats, cov)
         issues += self._check_display_transform(ir2, ir3 or {})
@@ -129,7 +167,13 @@ class A4Agent:
             # 单位换算），推导文本解析降为兜底——推导文本只承担展示，不再当事实存储；
             # 快照输入与登记值不一致会以 error 暴露（过期公式参数不再被旧 derivation 掩护）。
             spec = REGISTRY.get(key) if key is not None else None
-            snap_inputs = deps.snapshot_inputs(params, p, spec) if spec is not None else None
+            try:
+                snap_inputs = deps.snapshot_inputs(params, p, spec) if spec is not None else None
+            except units.UnresolvableQuantity as exc:
+                # 不允许用生成阶段旧的推导文本掩盖当前快照单位冲突。
+                issues.append(_issue("CHK-FORMULA-RECOMPUTE", "unverified",
+                                     f"参数「{p.get('name')}」上游输入无法换算：{exc}", [p["id"]]))
+                continue
             if snap_inputs is not None:
                 inputs = snap_inputs
                 source_note = "（输入取自参数快照）"
@@ -262,12 +306,12 @@ class A4Agent:
                 # 条目引用符号在 IR2 无对应值：应检未检（T14.4 升级，原 info）
                 issues.append(_issue(
                     "CHK-STD-UNCOVERED", "unverified",
-                    f"参数「{p.get('name')}」：{result['message']}", [p["id"]]))
+                    result["message"], [p["id"]]))
             elif result["status"] == "pending":
                 if p.get("source_type") == "standard":
                     issues.append(_issue(
                         "CHK-STD-PENDING", "unverified",
-                        f"参数「{p.get('name')}」：{result['message']}", [p["id"]]))
+                        result["message"], [p["id"]]))
                 # 非 standard 来源、无适用条目：无可核对内容，不产 issue
         return issues
 
@@ -276,10 +320,15 @@ class A4Agent:
         estimated = [p for p in params if p.get("source_type") == "estimated"]
         if not estimated:
             return []
-        names = "、".join(p.get("name", "?") for p in estimated)
+        groups: dict[str, list[str]] = {}
+        for p in estimated:
+            label = {"IR1.objectives": "需求输入", "IR1.inferred": "需求推断",
+                     "E1/manual": "人工输入", "E1/geometry": "几何输入"}.get(p.get("source_ref"), "估算参数")
+            groups.setdefault(label, []).append(p.get("name", "?"))
+        names = "；".join(f"{label} {len(items)} 项（{'、'.join(items)}）" for label, items in groups.items())
         return [_issue(
             "CHK-EST-UNVERIFIED", "info",
-            f"{len(estimated)} 个估算参数未经公式验证，请人工复核：{names}",
+            f"{len(estimated)} 项参数未经公式验证，请人工复核。{names}",
             [p["id"] for p in estimated])]
 
     # ------------------------------------------------------------------
@@ -500,13 +549,24 @@ class A4Agent:
         - pass → info（计 CSR 通过）；unverified → 应检未检显性（无测量/单位非长度/
           无该维检查器/声明参数缺失），不计 checked；
         - coverage：verified 对象的声明参数计入 applicable，产出判定计 checked；
-          ambiguous/unmatched 对象的参数由 CHK-SEM-MAPPING 承担（与 legacy skip 同口径，
-          不计 applicable）。
+          普通未匹配候选仍只报 CHK-SEM-MAPPING。拖鱼配方已绑定的尺寸在 STEP
+          熔合后即使无法独立定位，仍是应检项，不计入 checked 或 CSR。
         """
         mapping = ir3.get("param_mapping") or {}
         params_by_id = {str(p["id"]): p for p in ir2.get("parameters", [])}
+        ref = ir3.get("reference_used") or {}
+        towfish = (ref.get("generation_source") == "deterministic_recipe"
+                   and ref.get("file") == "towfish_recipe.py")
+        required = set()
+        judged = set()
         issues: list[dict[str, Any]] = []
         for obj in mapping.get("objects", []):
+            # 新配方按部件声明，旧配方按尺寸逐项生成几何候选。两者都保留未测项。
+            # 通用候选 legacy_param 来自网格近似匹配，不属于配方声明的必检尺寸。
+            recipe_dim = towfish and obj.get("role") != "legacy_param"
+            if recipe_dim:
+                required.update(str(e["param_id"]) for e in obj.get("params", [])
+                                if str(e.get("param_id")) in params_by_id)
             if obj.get("status") != "verified":
                 continue  # 非 verified 由 _check_semantic_mapping 显性（unverified）
             oid = str(obj.get("object_id", "?"))
@@ -515,7 +575,8 @@ class A4Agent:
             for entry in obj.get("params", []):
                 pid = str(entry.get("param_id", ""))
                 dim = str(entry.get("dim_type", "other"))
-                cov["applicable"] += 1  # 已声明且已确证绑定的参数 = 必检项
+                if not recipe_dim or pid not in params_by_id:
+                    cov["applicable"] += 1
                 param = params_by_id.get(pid)
                 if param is None:
                     noun = self._identity_noun(ir3)
@@ -537,9 +598,13 @@ class A4Agent:
                 tol_note = f"（容差 {tol:g}%）" if src == "global" else (
                     f"（容差 {tol:g}%，{'按参数登记' if src == 'param' else 'dim_type 缺省'}）")
                 verdict = checker(param, entry, tol)
+                if verdict["verdict"] in ("pass", "violation"):
+                    if recipe_dim:
+                        judged.add(pid)
+                    else:
+                        cov["checked"] += 1
                 if verdict["verdict"] == "pass":
                     stats["pass"] += 1
-                    cov["checked"] += 1
                     issues.append(_issue(
                         f"CHK-SEM-{dim.upper()}", "info",
                         f"语义一致：参数 {pid}「{param.get('name')}」= {_first_number(param.get('value'))}"
@@ -548,7 +613,6 @@ class A4Agent:
                         f"偏差 {verdict['deviation_pct']:.2f}%{tol_note}", [pid], feats))
                 elif verdict["verdict"] == "violation":
                     stats["violation"] += 1
-                    cov["checked"] += 1
                     issues.append(_issue(
                         f"CHK-SEM-{dim.upper()}", "error",
                         f"{pid}「{param.get('name')}」= {_first_number(param.get('value'))}"
@@ -557,11 +621,27 @@ class A4Agent:
                         f"（{entry.get('measurement')}），偏差 {verdict['deviation_pct']:.1f}%"
                         f"{tol_note}——建议回 A3 修正建模",
                         [pid], feats, suggestion="back_to_A3"))
+                elif (role == "drag_ring" and entry.get("measurement") == "none"
+                      and entry.get("measured_mm") is None
+                      and param.get("name") in ("拖曳环宽度", "拖曳环嵌入段长")
+                      and towfish):
+                    issues.append(_issue(
+                        f"CHK-SEM-{dim.upper()}", "unverified",
+                        f"「{param['name']}」待人工复核。拖曳环与尾锥熔合后，STEP 中的可见环长"
+                        "无法独立确定这一尺寸。请核对配方输入和熔合前的部件尺寸。", [pid], feats))
                 else:
                     issues.append(_issue(
                         f"CHK-SEM-{dim.upper()}", "unverified",
                         f"参数 {pid}「{param.get('name')}」语义核对未执行：{verdict.get('reason', '')}"
                         "（A-16 如实未检，请人工复核）", [pid], feats))
+        if required:
+            cov["applicable"] += len(required)
+            cov["checked"] += len(judged)
+            issues.append(_issue(
+                "CHK-RECIPE-COVERAGE", "info",
+                f"拖鱼配方尺寸已核对 {len(judged)}/{len(required)} 项"
+                f"（{len(judged) / len(required):.2%}），其余 {len(required - judged)} 项需人工复核。"
+                "已核对项包含符合和超差的尺寸。", sorted(required - judged)))
         return issues
 
     # ------------------------------------------------------------------
@@ -623,7 +703,7 @@ class A4Agent:
         mapping = ir3.get("param_mapping") or {}
         noun = A4Agent._identity_noun(ir3)
         issues: list[dict[str, Any]] = []
-        known = {str(p.get("id")) for p in ir2.get("parameters", [])}
+        known = {str(p.get("id")): str(p.get("name", "")) for p in ir2.get("parameters", [])}
         for obj in mapping.get("objects", []):
             if obj.get("status") == "verified":
                 continue
@@ -632,6 +712,13 @@ class A4Agent:
                 continue
             dangling = [pid for pid in pids if pid not in known]
             note = f"；{noun}引用了 IR2 不存在的参数 {dangling}（请核对）" if dangling else ""
+            if obj.get("role") == "拖曳环内部边界":
+                labels = "、".join(f"{known.get(pid, '')}（{pid}）" for pid in pids)
+                issues.append(_issue(
+                    "CHK-SEM-MAPPING", "unverified",
+                    f"{labels}未能自动核对。实体合并后，STEP 中看不到拖曳环的内部交界，请对照建模脚本和原始尺寸复核。{note}",
+                    pids, []))
+                continue
             issues.append(_issue(
                 "CHK-SEM-MAPPING", "unverified",
                 f"对象 {obj.get('object_id')}（role={obj.get('role')}）映射状态为 "

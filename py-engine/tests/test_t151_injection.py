@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """T15.1 结构化参数注入与振幅条款治理单测（PHASE-015，ADR-014 §3）。
 
-- prompts：对象声明注释通用节（@obj/@display）、振幅条款物理/显示分离、PROMPT_VERSION=3；
+- prompts：对象声明注释通用节（@obj/@display）、振幅条款物理/显示分离、PROMPT_VERSION=5；
 - agent._generate：完整 IR2 参数 JSON 注入（脚本取数唯一权威事实源）；
 - identity.parse_display_transforms：@display 声明解析（畸形行容错跳过，A-16 不造值）；
 - A3Agent._build_ir3：display_transforms 进 IR3（无声明省略字段=旧形态）；
@@ -52,7 +52,7 @@ class TestPromptContract:
 
     def test_prompt_version_bumped(self):
         """T15.1 文本变更 → PROMPT_VERSION 递增（A0-3 缓存指纹自动失效）。"""
-        assert PROMPT_VERSION == "4"
+        assert PROMPT_VERSION == "5"
 
 
 # ------------------------------------------------------------------------------

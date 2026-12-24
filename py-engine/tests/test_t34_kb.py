@@ -112,8 +112,8 @@ def test_graph_api_ok_and_unavailable(client, monkeypatch):
         def available(self):
             return True
 
-        def graph_sample(self, limit):
-            return SAMPLE
+        def graph_sample(self, limit, **opts):
+            return {**SAMPLE, "limit": limit}
 
         def neighborhood(self, key, depth, limit):
             return {"center": SAMPLE["nodes"][0], "nodes": SAMPLE["nodes"], "edges": SAMPLE["edges"]}
@@ -121,6 +121,9 @@ def test_graph_api_ok_and_unavailable(client, monkeypatch):
     monkeypatch.setattr(ns, "Neo4jStore", lambda: OkStore())
     r = client.get("/api/v1/kb/graph", headers=AUTH)
     assert r.status_code == 200 and len(r.json()["nodes"]) == 2
+    assert client.get("/api/v1/kb/graph?limit=700", headers=AUTH).json()["limit"] == 700
+    assert client.get("/api/v1/kb/graph?limit=9999", headers=AUTH).json()["limit"] == 1000
+    assert client.get("/api/v1/kb/graph?limit=9999&q=k1", headers=AUTH).json()["limit"] == 500
     r = client.get("/api/v1/kb/graph/neighborhood", headers=AUTH, params={"key": "k1", "depth": 2})
     assert r.status_code == 200 and r.json()["center"]["key"] == "k1"
 

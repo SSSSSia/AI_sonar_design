@@ -45,6 +45,7 @@ def write_extractions_to_graph(store: Any, extractions: list[dict[str, Any]], do
                 key=key, name=e["name"], doc=doc_id,
                 desc=str((e.get("payload") or {}).get("description") or ""),
             )
+        linked = 0
         for r in relations:
             payload = r.get("payload") or {}
             src_key = name_to_key.get(str(payload.get("source") or ""))
@@ -52,6 +53,7 @@ def write_extractions_to_graph(store: Any, extractions: list[dict[str, Any]], do
             if not src_key or not dst_key:
                 continue  # 两端实体不在本批 confirmed 集合内——悬挂关系不入图
             rel = _safe_rel_type(r["etype"])
+            linked += 1
             session.run(
                 "MATCH (a {key: $src}), (b {key: $dst}) "
                 f"MERGE (a)-[rel:`{rel}`]->(b) "
@@ -65,7 +67,7 @@ def write_extractions_to_graph(store: Any, extractions: list[dict[str, Any]], do
         embeddings = store.embed_entity_keys(list(dict.fromkeys(name_to_key.values())))
     except Exception as exc:
         logger.warning("实体 embedding 钩子失败（回填脚本可补）: %s", exc)
-    return {"entities": len(entities), "relations": len(relations), "embeddings": embeddings}
+    return {"entities": len(entities), "relations": linked, "embeddings": embeddings}
 
 
 def _refresh_text_corpus() -> int:
@@ -139,8 +141,7 @@ def build_one(doc_id: str) -> dict[str, Any]:
         detail["graph"] = f"failed: {exc}"
 
     # ③ 语料层：先落 indexed 状态再刷新（all_indexed_chunks 只取 indexed 文档）
-    if ok_layers > 0:
-        kb_store.update_document(doc_id, status="indexed")
+    kb_store.update_document(doc_id, status="indexed")
     try:
         detail["corpus"] = {"chunks": _refresh_text_corpus()}
         ok_layers += 1
@@ -164,13 +165,14 @@ def _graph_key_of(row: dict[str, Any]) -> str | None:
         return _content_key(row["name"])
     payload = row.get("payload") or {}
     if payload.get("source") and payload.get("target"):
-        return f"{_content_key(str(payload['source']))}->{_content_key(str(payload['target']))}"
+        # kb_extractions.graph_key is varchar(32), relation keys include two 16-char components.
+        return _content_key(payload["source"], row.get("etype"), payload["target"])
     return None
 
 
 def build_documents(doc_ids: list[str] | None = None) -> dict[str, Any]:
     """批量构建（缺省=所有未 indexed 文档——增量语义，§6 ⑥）。"""
-    if not doc_ids:
+    if doc_ids is None:
         doc_ids = [
             d["doc_id"] for d in kb_store.list_documents(500) if d["status"] != "indexed"
         ]

@@ -115,6 +115,7 @@ celery_app.conf.update(
         {"sonarcad.a3": {"queue": "sonarcad.a3"}},
         {"sonarcad.a4": {"queue": "sonarcad.a4"}},
         {"sonarcad.a5": {"queue": "sonarcad.a5"}},
+        {"sonarcad.kb_extract": {"queue": "sonarcad.kb"}},
         {"sonarcad.kb_build": {"queue": "sonarcad.kb"}},
         {"sonarcad.ref_validate": {"queue": "sonarcad.kb"}},  # T19.5 上传自动验证（复用 kb 队列）
         {"sonarcad.*": {"queue": "sonarcad.echo"}},

@@ -66,7 +66,7 @@ export interface ParamProposal {
   new_value: number
   delta_pct: number
   dimension: number
-  status: 'proposed' | 'applied' | 'ignored'
+  status: 'proposed' | 'applied' | 'ignored' | 'superseded'
   applied_ir2_version?: number | null
   created_at?: string
   [k: string]: unknown

@@ -10,6 +10,10 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import time
+import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from minio import Minio
@@ -106,3 +110,70 @@ def remove_object(bucket: str, object_key: str) -> None:
     """删除对象（T3.1 文档删除同步清理，§6 ⑦）。对象不存在时静默（幂等）。"""
     _ensure_buckets()
     _get_client().remove_object(bucket, object_key)
+
+
+class A3Artifacts:
+    """本次 A3 调用独占的两个对象。只记录实际发起过 PUT 的键，绝不按前缀清理。"""
+
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.attempted: list[tuple[str, str]] = []
+        self.step = None
+        self.script_sha = None
+        self.retained = False
+
+    def upload(self, step_file: Path, script: str):
+        if self.attempted:
+            raise RuntimeError("同一次 A3 只能上传一对产物")
+        prefix = f"{self.session_id}/a3/{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex}"
+        # 先登记再请求。对象已写入但 ACK 丢失时，失败分支也能精确补偿。
+        self.attempted.append((BUCKET_STEP_MODELS, f"{prefix}/sonar_model.step"))
+        step = upload_artifact(step_file, *self.attempted[-1])
+        self.attempted.append((BUCKET_CAD_SCRIPTS, f"{prefix}/generated_script.py"))
+        source = upload_text(script, *self.attempted[-1])
+        self.step, self.script_sha = dict(step), source.get("sha256")
+        return step, source
+
+    def verify(self, ir3: dict) -> None:
+        script = ir3.get("cadquery_script")
+        if (not self.step or ir3.get("step_file") != self.step or not isinstance(script, str)
+                or hashlib.sha256(script.encode("utf-8")).hexdigest() != self.script_sha):
+            raise RuntimeError("IR3 与本次上传的 STEP 或脚本不一致，已停止保存")
+
+    def discard(self) -> None:
+        if self.retained:
+            return
+        for bucket, key in reversed(self.attempted):
+            try:
+                remove_object(bucket, key)
+            except Exception as exc:
+                # 保留原始故障。键来自服务端，供运维对账；不打印异常正文或认证信息。
+                logger.error("A3 补偿未确认，请核查 %s/%s (%s)", bucket, key, type(exc).__name__)
+
+
+_active_a3: ContextVar[A3Artifacts | None] = ContextVar("active_a3", default=None)
+
+
+@contextmanager
+def a3_artifacts(session_id: str):
+    """将工具写入与本次任务绑定。快照已提交或结果未知时由调用方显式保留。"""
+    batch = A3Artifacts(session_id)
+    token = _active_a3.set(batch)
+    try:
+        yield batch
+    finally:
+        _active_a3.reset(token)
+        batch.discard()
+
+
+def upload_a3_pair(session_id: str, step_file: Path, script: str) -> tuple[dict, dict]:
+    batch = _active_a3.get()
+    if batch is not None:
+        if session_id != batch.session_id:
+            raise RuntimeError("A3 上传会话与当前任务不一致")
+        return batch.upload(step_file, script)
+    # 单独运行 Agent 时没有 worker 的数据库提交点，双写成功后即交还调用方。
+    with a3_artifacts(session_id) as standalone:
+        pair = standalone.upload(step_file, script)
+        standalone.retained = True
+        return pair

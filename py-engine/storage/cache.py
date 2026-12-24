@@ -136,11 +136,16 @@ def set_json(key: str, value: Any, ttl_s: int) -> bool:
 
 
 # ---- 三层专用入口（键名约定集中于此） ----
-def llm_cache_key(provider_tag: str, messages: list[dict[str, str]], kwargs: dict[str, Any]) -> str:
+def llm_cache_key(provider_tag: str, messages: list[dict[str, str]], kwargs: dict[str, Any],
+                  *, scope: str | None = None) -> str:
     """provider_tag = "{base_url}|{model}"（T9.6 修订：不含供应商标识会让 mock/换供应商
     场景跨实例命中旧响应——e2e 不可重复的实测教训）。timeout_s 不参与（不影响生成语义）。"""
     semantic = {k: v for k, v in kwargs.items() if k != "timeout_s"}
-    return f"cache:llm:call:{fingerprint(provider_tag, messages, semantic)}"
+    # 新采样作用域单独入键，不进入请求体。无作用域的旧调用保留原键。
+    parts = [provider_tag, messages, semantic]
+    if scope:
+        parts.append(scope)
+    return f"cache:llm:call:{fingerprint(*parts)}"
 
 
 def kb_cache_key(query: str, kb_ids: list[str] | None, fusion: str | None = None) -> str:
@@ -167,6 +172,8 @@ def codegen_cache_key(
     prompt_version: str = "",
     rules_version: str = "",
     attempt: int = 0,
+    *,
+    scope: str | None = None,
 ) -> str:
     """IR2 参数指纹 + 生成配置指纹（T16.0 A0-3，PHASE-016）：design_document +
     parameters（A2 产物变动即 miss）+ 供应商标识（同 IR2 换供应商应 miss）+
@@ -174,14 +181,15 @@ def codegen_cache_key(
     版本 + 领域规则版本——同 IR2 换范例/提示词/规则必须 miss，参考更新对既有方案生效。
     attempt（T19.6，ADR-019 决策 5）：同会话重派采样序号（调用方传既有 IR3 快照数，含
     已失效）——attempt>0 才入指纹材料（首派 0 与旧键逐字节一致，关闭态回滚保证）；
-    gate 驳回 rework 同 IR2 换采样序号 → 键必 miss → 换新采样（缓存回声根治，
-    「gate2 驳回后清 cache:codegen:*」运维纪律退役）。"""
+    scope 隔离不同会话及不同返工意见。A3 将重采样的外层键传给内层模型缓存。"""
     parts: list[Any] = [
         ir2.get("design_document", ""), ir2.get("parameters", []),
         provider_tag, ref_fingerprint, prompt_version, rules_version,
     ]
     if attempt:
         parts.append(f"attempt:{int(attempt)}")
+    if scope:
+        parts.append(scope)
     key = fingerprint(*parts)
     return f"cache:codegen:{key}"
 

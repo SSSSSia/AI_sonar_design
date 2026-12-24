@@ -16,7 +16,7 @@ def _ir2(value=100, unit="mm", derivation="缆长 len=100 mm，按任务书区�
         "design_document": "# 方案\n正文",
         "parameters": [{
             "id": "P-001", "name": "缆长", "value": value, "unit": unit,
-            "source_type": "estimated", "source_ref": "任务书",
+            "source_type": "estimated", "source_ref": "IR1.objectives",
             "derivation": derivation, "confidence": "medium", "trace_id": "t-1",
         }],
     }

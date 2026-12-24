@@ -57,6 +57,18 @@ def _good_params():
     ]
 
 
+def _confirmed(param):
+    return dict(param, source_type="estimated", source_ref="E1/manual", derivation="设计人员确认当前取值")
+
+
+def _rule_result(check, *args):
+    """独立观察规则的判定和计数，入口参数筛选另用 run 核对。"""
+    stats = {"pass": 0, "violation": 0}
+    coverage = {"checked": 0, "applicable": 0}
+    issues = check(*args, stats, coverage)
+    return issues, stats, coverage
+
+
 def _severity(issues, constraint_id):
     return [i["severity"] for i in issues if i["constraint_id"] == constraint_id]
 
@@ -104,7 +116,20 @@ def test_full_green_report_is_pass(no_standards):
         "geometry_summary": {"source": "extracted", "bbox_mm": [54.5, 54.5, 480.0],
                              "volume_mm3": 1.0, "part_count": 1},
     }
-    ir4 = A4Agent().run(_ir2([param]), ir3)
+    agent = A4Agent()
+    issues, stats, cov = _rule_result(agent._check_geometry, _ir2([param]), ir3)
+    assert _severity(issues, "CHK-GEO-NUM") == ["info"]
+    assert stats == {"pass": 1, "violation": 0}
+    assert cov == {"checked": 1, "applicable": 1}
+
+    # 实测符合容差仍不构成对文献值的人工确认。
+    pending = agent.run(_ir2([param]), ir3)
+    assert pending["overall"] == "incomplete"
+    assert _severity(pending["issues"], "CHK-GEO-NUM") == ["info"]
+    assert _severity(pending["issues"], "CHK-PARAM-PENDING") == ["unverified"]
+    assert _first(pending["issues"], "CHK-PARAM-PENDING")["related_params"] == ["P-001"]
+
+    ir4 = agent.run(_ir2([_confirmed(param)]), ir3)
     assert ir4["overall"] == "pass"
     assert ir4["csr"] == 100.0
     assert ir4["coverage"] == {"checked": 1, "applicable": 1, "ratio": 100.0}
@@ -134,11 +159,57 @@ def test_formula_unresolvable_source_ref_is_unverified(no_standards):
     assert ir4["coverage"] == {"checked": 0, "applicable": 1, "ratio": 0.0}
 
 
-def test_formula_non_numeric_value_is_error():
+def test_formula_non_numeric_value_is_error(no_standards):
     params = _good_params()
     params[2]["value"] = "待定"
-    ir4 = A4Agent().run(_ir2(params), _ir3())
+    agent = A4Agent()
+    issues, stats, cov = _rule_result(agent._check_formula, params)
+    assert _severity(issues, "CHK-FORMULA-RECOMPUTE") == ["error"]
+    assert _first(issues, "CHK-FORMULA-RECOMPUTE")["suggestion"] == "back_to_A2"
+    assert stats == {"pass": 0, "violation": 1}
+    assert cov == {"checked": 1, "applicable": 1}
+
+    # 入口把“待定”识别为缺值。显式给出的非法字符串仍须报错。
+    missing = agent.run(_ir2([params[0], params[2]]), _ir3())
+    assert _severity(missing["issues"], "CHK-FORMULA-RECOMPUTE") == []
+    assert missing["coverage"] is None and missing["csr"] is None
+    params[2]["value"] = "无效格式"
+    ir4 = agent.run(_ir2([params[0], params[2]]), _ir3())
     assert _severity(ir4["issues"], "CHK-FORMULA-RECOMPUTE") == ["error"]
+    assert ir4["overall"] == "fail" and ir4["csr"] == 0.0
+    assert ir4["coverage"] == {"checked": 1, "applicable": 1, "ratio": 100.0}
+
+
+@pytest.mark.parametrize("with_review", [False, True])
+@pytest.mark.parametrize("kind", ["formula", "estimated"])
+def test_missing_value_prevents_pass_even_with_valid_geometry(no_standards, with_review, kind):
+    """几何检查全部通过时，不能依靠无关的未检几何提示掩盖缺值。"""
+    count, _, formula, _ = _good_params()
+    missing = (dict(formula, value="待定") if kind == "formula" else
+               _param("P-003", "供电方式", None, "estimated", "A2/llm-proposal", "待补"))
+    measured = _param("P-005", "外径", 50, "estimated", "E1/manual", "已确认", unit="mm")
+    ir2 = _ir2([count, missing, measured])
+    if with_review:
+        ir2["parameter_reviews"] = [{
+            "name": missing["name"], "reason": "unverified", "candidates": [{"value": "未明确"}],
+        }]
+    ir3 = _ir3([{"feature_id": "F-001", "linked_param_id": "P-005",
+                 "geometry": {"bbox_mm": [50, 50, 480], "linked_dim": 0}}])
+    ir3["geometry_summary"] = {"source": "extracted", "part_count": 1, "volume_mm3": 1}
+    result = A4Agent().run(ir2, ir3)
+    assert result["overall"] == "incomplete"
+    assert result["coverage"] == {"checked": 1, "applicable": 1, "ratio": 100.0}
+    assert result["csr"] == 100.0
+    assert _severity(result["issues"], "CHK-GEO-NUM") == ["info"]
+    assert _severity(result["issues"], "CHK-FORMULA-RECOMPUTE") == []
+    pending, = [i for i in result["issues"] if i["severity"] == "unverified"]
+    assert pending["constraint_id"] == ("CHK-PARAM-REVIEW" if with_review else "CHK-PARAM-PENDING")
+    assert pending["related_params"] == ["P-003"]
+    assert missing["name"] in pending["message"]
+    if kind == "formula" and not with_review:
+        assert "未执行复算" in pending["message"]
+    else:
+        assert "缺少设计条件" in pending["message"]
 
 
 # ----------------------------------------------------------------------
@@ -155,9 +226,31 @@ def test_case_interval_violation_is_warning(no_standards):
                f"{KB_REF}#DI≈10lg(N)",
                "指向性指数 DI = n=100 → 代入计算得 20.0 dB", unit="dB"),
     ]
-    ir4 = A4Agent().run(_ir2(params), _ir3())
-    assert _severity(ir4["issues"], "CHK-CASE-INTERVAL") == ["warning"]
-    # 快照取数 n=32 → 复算 15.05 ≠ 采纳值 20（derivation 里的 n=100 不再作数）
+    agent = A4Agent()
+    assert _severity(agent._check_case(params), "CHK-CASE-INTERVAL") == ["warning"]
+    issues, stats, cov = _rule_result(agent._check_formula, params)
+    assert _severity(issues, "CHK-FORMULA-RECOMPUTE") == ["unverified"]
+    assert "尚待设计人员确认" in issues[0]["message"]
+    assert stats == {"pass": 0, "violation": 0}
+    assert cov == {"checked": 0, "applicable": 1}
+
+    pending = agent.run(_ir2(params), _ir3())
+    assert _severity(pending["issues"], "CHK-CASE-INTERVAL") == ["warning"]
+    assert _severity(pending["issues"], "CHK-FORMULA-RECOMPUTE") == []
+    blocked = [i for i in pending["issues"] if i["constraint_id"] == "CHK-PARAM-PENDING"]
+    assert {tuple(i["related_params"]) for i in blocked} == {("P-001",), ("P-002",)}
+    assert all(i["severity"] == "unverified" for i in blocked)
+    assert pending["overall"] == "incomplete"
+    assert pending["coverage"] is None and pending["csr"] is None
+
+    # 人工确认后，快照取数 n=32 → 复算 15.05 ≠ 采纳值 20（derivation 里的 n=100 不再作数）。
+    confirmed = [_confirmed(params[0]), params[1]]
+    issues, stats, cov = _rule_result(agent._check_formula, confirmed)
+    assert _severity(issues, "CHK-FORMULA-RECOMPUTE") == ["error"]
+    assert "参数快照" in issues[0]["message"]
+    assert stats == {"pass": 0, "violation": 1}
+    assert cov == {"checked": 1, "applicable": 1}
+    ir4 = agent.run(_ir2(confirmed), _ir3())
     err = [i for i in ir4["issues"] if i["constraint_id"] == "CHK-FORMULA-RECOMPUTE"
            and i["severity"] == "error"]
     assert len(err) == 1 and "参数快照" in err[0]["message"]
@@ -211,9 +304,21 @@ def test_case_source_param_also_checked_by_standard(monkeypatch):
     monkeypatch.setattr(standards, "REGISTRY_STANDARDS", [spec])
     monkeypatch.setattr(standards, "load_enabled_standards", lambda max_age_s=30: [])
     params = [_param("P-002", "阵元间距", 0.2, "case", "KB 案例", "案例登记 0.2m", unit="m")]
-    ir4 = A4Agent().run(_ir2(params), _ir3())
-    # case 来源参数经军标条目判定通过（value 长度族换算 mm=200 ≥ 0.5）：
-    # 若仍按 source_type=standard 分流，此处 csr 将为 None（无任何确定性检查）
+    # 标准规则本身按名称匹配并换算长度单位，0.2m 对应 200mm。
+    agent = A4Agent()
+    issues, stats, cov = _rule_result(agent._check_standard, params)
+    assert issues == []
+    assert stats == {"pass": 1, "violation": 0}
+    assert cov == {"checked": 1, "applicable": 1}
+
+    pending = agent.run(_ir2(params), _ir3())
+    assert _severity(pending["issues"], "CHK-PARAM-PENDING") == ["unverified"]
+    assert _first(pending["issues"], "CHK-PARAM-PENDING")["related_params"] == ["P-002"]
+    assert pending["overall"] == "incomplete"
+    assert pending["coverage"] is None and pending["csr"] is None
+
+    ir4 = agent.run(_ir2([_confirmed(params[0])]), _ir3())
+    assert _severity(ir4["issues"], "CHK-PARAM-PENDING") == []
     assert ir4["csr"] == 100.0
     assert ir4["coverage"] == {"checked": 1, "applicable": 1, "ratio": 100.0}
 

@@ -1,10 +1,14 @@
-import { useEffect, useState } from 'react'
+import { PersonalPreferences } from './PersonalPreferences'
+import { menuKey, steps, sessionTarget } from '../lib/workspace'
+import { useEffect, useRef, useState } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   App as AntdApp, Avatar, Badge, Button, Drawer, Dropdown, Empty, Grid, Layout, List, Menu, Popover, Space, Tag, Tooltip, Typography,
 } from 'antd'
 import {
-  BellOutlined, CloudServerOutlined, DashboardOutlined, DatabaseOutlined, DeleteOutlined, FolderOutlined, LogoutOutlined,
+  ApartmentOutlined, SearchOutlined, NodeIndexOutlined, FileSearchOutlined, PlusCircleOutlined,
+  BuildOutlined, AuditOutlined, ReadOutlined, HistoryOutlined, ControlOutlined, FileDoneOutlined,
+  CodeOutlined, UnorderedListOutlined, PartitionOutlined, FormOutlined, BellOutlined, CloudServerOutlined, DashboardOutlined, DatabaseOutlined, DeleteOutlined, FolderOutlined, LogoutOutlined,
   MenuFoldOutlined, MenuOutlined, MenuUnfoldOutlined, ReloadOutlined, SettingOutlined, UserOutlined,
 } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -30,26 +34,39 @@ const ROLE_LABEL: Record<string, string> = {
 }
 
 /** 菜单按角色过滤（审查 P1-5）+ 分组标题（审查 P2-2：工作台/知识/系统）。 */
-function menuGroupsFor(roles: string[]) {
-  const groups = [
-    {
-      key: 'g-workbench', label: '工作台', type: 'group' as const,
-      children: [
-        { key: '/', icon: <DashboardOutlined />, label: '仪表盘' },
-        { key: '/projects', icon: <FolderOutlined />, label: '项目管理' },
-      ],
-    },
-    {
-      key: 'g-knowledge', label: '知识', type: 'group' as const,
-      children: [{ key: '/kb', icon: <DatabaseOutlined />, label: '知识库管理' }],
-    },
-  ]
-  if (roles.includes('admin')) {
-    groups.push({
-      key: 'g-system', label: '系统', type: 'group' as const,
-      children: [{ key: '/admin', icon: <SettingOutlined />, label: '系统管理' }],
-    })
+function menuGroupsFor(roles: string[], sid?: string) {
+  const admin = roles.includes('admin')
+  const groups = [{
+    key: 'design', label: '设计工作台', type: 'group' as const,
+    children: [
+      { key: '/', icon: <DashboardOutlined />, label: '工作概览' },
+      { key: '/projects', icon: <FolderOutlined />, label: '项目管理' },
+      { key: '/sessions', icon: <UnorderedListOutlined />, label: '设计会话' },
+      { key: '/sessions?status=paused', icon: <AuditOutlined />, label: '待审阅' },
+      ...(admin || roles.includes('designer') ? [{ key: '/sessions/new', icon: <PlusCircleOutlined />, label: '新建设计' }] : []),
+    ],
+  }]
+  if (sid) {
+    const icons = [ReadOutlined, FormOutlined, NodeIndexOutlined, BuildOutlined, FileDoneOutlined, HistoryOutlined]
+    groups.push({ key: 'context', label: '当前会话', type: 'group', children: steps.map(([key, label], index) => {
+      const Icon = icons[index]
+      return { key: '/sessions/' + sid + '/' + key, icon: <Icon />, label }
+    }) })
   }
+  groups.push({ key: 'knowledge', label: '知识与建模', type: 'group', children: [
+    { key: '/kb?tab=bases', icon: <DatabaseOutlined />, label: '知识库与文档' },
+    { key: '/kb?tab=search', icon: <SearchOutlined />, label: '知识检索' },
+    { key: '/kb?tab=graph', icon: <ApartmentOutlined />, label: '图谱浏览' },
+    { key: '/kb?tab=references', icon: <CodeOutlined />, label: 'CAD 模板库' },
+    ...(admin ? [
+      { key: '/kb?tab=registry', icon: <PartitionOutlined />, label: '三库管理' },
+      { key: '/kb?tab=metadata', icon: <FileSearchOutlined />, label: '元数据管理' },
+    ] : []),
+  ] })
+  if (admin) groups.push({ key: 'settings', label: '系统', type: 'group', children: [
+    { key: '/kb?tab=providers', icon: <ControlOutlined />, label: '模型供应商' },
+    { key: '/admin', icon: <SettingOutlined />, label: '系统管理' },
+  ] })
   return groups
 }
 
@@ -183,7 +200,8 @@ function NotificationBell() {
         markRead(item.id)
         void markNotificationRead(item.id).catch(() => {})
         if (inDrawer) setAllOpen(false)
-        navigate(`/sessions/${item.sessionId}`)
+        const target = '/sessions/' + item.sessionId + (item.kind === 'review_request' ? '/review' : item.kind === 'alert' ? '/logs' : '/overview')
+        if (checkNavGuard(target)) navigate(target)
       }}
     >
       <List.Item.Meta
@@ -361,7 +379,7 @@ function LlmStatusPill() {
  *  A-16：不夸大——探测失败/未配置一律如实灰/红态，不显示假「运行中」。 */
 function SysStatusBox() {
   const engine = useQuery({ queryKey: ['sys-engine-health'], queryFn: getEngineHealth, retry: false, refetchInterval: 60_000 })
-  const kb = useQuery({ queryKey: ['sys-kb-status'], queryFn: getKbStatus, retry: false, refetchInterval: 60_000 })
+  const kb = useQuery({ queryKey: ['kb-status'], queryFn: getKbStatus, retry: 1, refetchInterval: 60_000 })
   const llm = useQuery({ queryKey: ['llm-provider-sysbox'], queryFn: getLlmProvider, retry: false, refetchInterval: 60_000 })
 
   type Row = { label: string; state: 'up' | 'warn' | 'down' | 'na'; val: string }
@@ -376,7 +394,7 @@ function SysStatusBox() {
     else rows.push({ label: 'Agent 集群', state: 'down', val: '异常' })
   }
 
-  if (kb.isError) rows.push({ label: '知识库', state: 'down', val: '不可达' })
+  if (kb.isError) rows.push({ label: '知识库', state: 'warn', val: '状态查询失败' })
   else if (!kb.data) rows.push({ label: '知识库', state: 'na', val: '探测中' })
   // 网关侧 /kb/status 为粗粒度服务状态（不含 pgvector/neo4j 明细）；存储级现状在系统管理页如实展示
   else rows.push({ label: '知识库', state: 'up', val: '在线' })
@@ -389,17 +407,18 @@ function SysStatusBox() {
 
   const color: Record<Row['state'], string> = { up: 'var(--ok)', warn: 'var(--warn)', down: 'var(--err)', na: 'var(--text-3)' }
   return (
-    <div style={{ margin: '4px 10px 8px', padding: '8px 12px', border: '1px solid var(--hairline)', borderRadius: 8, background: 'var(--bg-deep)' }}>
+    <div className="sidebar-status" style={{ margin: '4px 10px 8px', padding: '8px 12px', border: '1px solid var(--hairline)', borderRadius: 8, background: 'var(--bg-deep)' }}>
       <div style={{ fontSize: 10.5, color: 'var(--text-3)', letterSpacing: '.5px', marginBottom: 5 }}>系统状态</div>
       {rows.map((r) => (
-        <div key={r.label} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-2)', padding: '2px 0' }}>
+        <div key={r.label} title={r.label+' · '+r.val} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-2)', padding: '2px 0' }}>
           <span
             aria-hidden
             className={r.state === 'up' ? 'status-pulse' : undefined}
             style={{ width: 6, height: 6, borderRadius: 3, flex: 'none', background: color[r.state] }}
           />
-          {r.label}
-          <span style={{ marginLeft: 'auto', color: 'var(--text-3)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 108 }}>{r.val}</span>
+          <span className="status-full">{r.label}</span>
+          <span className="status-short">{r.label.split(' ')[0]}</span>
+          <span className="status-full" style={{ marginLeft: 'auto', color: 'var(--text-3)', fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 108 }}>{r.val}</span>
         </div>
       ))}
     </div>
@@ -410,8 +429,9 @@ export default function AppLayout() {
   const navigate = useNavigate()
   const location = useLocation()
   const screens = Grid.useBreakpoint()
-  const [collapsed, setCollapsed] = useState(false)
+  const [collapsed, setCollapsed] = useState<boolean>()
   const [mobileNav, setMobileNav] = useState(false)
+  const [editingUser, setEditingUser] = useState<string | null>(null)
   const username = useAuthStore((s) => s.username)
   const displayName = useAuthStore((s) => s.displayName)
   const roles = useAuthStore((s) => s.roles)
@@ -420,12 +440,23 @@ export default function AppLayout() {
   // 响应式（PHASE-004 §2.5）：<768 侧栏收进抽屉；<1200 自动折叠为图标栏
   const hideSider = screens.md === false
   const autoCollapse = screens.xl === false
-  const effectiveCollapsed = autoCollapse || collapsed
+  const effectiveCollapsed = collapsed ?? autoCollapse
 
-  const MENU_ITEMS = menuGroupsFor(roles)
-  const flatKeys = MENU_ITEMS.flatMap((g) => ('children' in g ? g.children : [])).map((m) => m.key)
-  const selectedKey =
-    flatKeys.find((k) => k !== '/' && location.pathname.startsWith(k)) ?? '/'
+  const sid = location.pathname.match(/^\/sessions\/(?!new$)([^/]+)/)?.[1]
+  const MENU_ITEMS = menuGroupsFor(roles, sid)
+  const selectedKey = menuKey(location.pathname, location.search)
+  const queryClient = useQueryClient()
+  const main = useRef<HTMLDivElement>(null)
+  useEffect(() => { main.current?.scrollTo?.(0, 0) }, [location.pathname, selectedKey])
+  function go(key: string) {
+    const currentSession = sid && key.startsWith('/sessions/' + sid + '/')
+    const intoKb = key.startsWith('/kb?')
+    if (key === location.pathname + location.search) return
+    const state = key === '/sessions/new' ? { from: location.pathname + location.search }
+      : intoKb && sid ? { ...location.state, sessionBack: location.pathname + location.search }
+      : currentSession || (intoKb && location.pathname === '/kb') ? location.state : null
+    navigate(sessionTarget(key, location.pathname, location.search), { state })
+  }
 
   // 收缩态把分组平铺为纯图标（分组标题在窄栏里会以文字夹在图标间，观感差），
   // 组间插分隔线保留层级；antd 收缩态对平铺项自动出悬浮提示。
@@ -457,13 +488,12 @@ export default function AppLayout() {
             onClick={({ key }) => {
               // 草稿守卫（新会话页注册）：返回 false 表示确认框待处理，取消本次跳转
               if (!checkNavGuard(key)) return
-              navigate(key)
+              go(key)
             }}
           />
           {/* 系统状态盒（UI-3）：仅展开态显示；收缩态以顶栏 LLM 胶囊兜底 */}
-          {!effectiveCollapsed && <SysStatusBox />}
-          {/* 自绘收起/展开按钮替代 antd 默认触发条；窄屏强制收缩时该按钮无效，隐藏 */}
-          {!autoCollapse && (
+          {!sid && !effectiveCollapsed && <SysStatusBox />}
+          {/* 窄屏默认收起，始终允许恢复文字导航。 */}
             <div style={{ borderTop: '1px solid var(--hairline)', padding: '6px 8px 8px' }}>
               <Tooltip title={effectiveCollapsed ? '展开侧栏' : undefined}>
                 <Button
@@ -476,7 +506,6 @@ export default function AppLayout() {
                 </Button>
               </Tooltip>
             </div>
-          )}
         </Sider>
       )}
       <Drawer
@@ -494,12 +523,12 @@ export default function AppLayout() {
           items={MENU_ITEMS}
           onClick={({ key }) => {
             if (!checkNavGuard(key)) return
-            navigate(key)
+            go(key)
             setMobileNav(false)
           }}
         />
       </Drawer>
-      <Layout style={{ overflowY: 'auto' }}>
+      <Layout ref={main} style={{ overflowY: 'auto' }}>
         <Header
           style={{
             background: 'rgba(255, 255, 255, .92)', backdropFilter: 'blur(10px)', borderBottom: '1px solid var(--border)',
@@ -511,23 +540,33 @@ export default function AppLayout() {
           {hideSider && (
             <>
               <Button type="text" icon={<MenuOutlined />} onClick={() => setMobileNav(true)} aria-label="打开导航" />
-              <Space size={8}>
-                <SonarMark size={22} />
-                <span style={{ fontWeight: 600, fontSize: 13.5 }}>Sonar-CAD</span>
-              </Space>
+              <SonarMark size={22} />
             </>
           )}
+          <span className="workspace-title">
+            {screens.md && <span>{MENU_ITEMS.find(g => g.children.some(m => m.key === selectedKey))?.label}　/　</span>}
+            {MENU_ITEMS.flatMap(g => g.children).find(m => m.key === selectedKey)?.label}
+          </span>
           <span style={{ flex: 1 }} />
           {screens.md && <LlmStatusPill />}
           <NotificationBell />
-          <Dropdown
+          <Dropdown trigger={['click']} placement="bottomRight"
             menu={{
               items: [
+                {
+                  key: 'preferences',
+                  icon: <SettingOutlined />,
+                  label: '个人偏好',
+                  onClick: () => setEditingUser(username),
+                },
+                { type: 'divider' },
                 {
                   key: 'logout',
                   icon: <LogoutOutlined />,
                   label: '退出登录',
                   onClick: () => {
+                    queryClient.clear()
+                    useNotifyStore.getState().clearAll()
                     clear()
                     navigate('/login')
                   },
@@ -535,7 +574,7 @@ export default function AppLayout() {
               ],
             }}
           >
-            <Space style={{ cursor: 'pointer' }}>
+            <Button type="text" aria-label="账号菜单" style={{ paddingInline: 4, height: 36 }}>
               <Avatar
                 size={26} icon={<UserOutlined />}
                 style={{ background: 'var(--grad-primary)', color: '#ffffff' }}
@@ -548,12 +587,15 @@ export default function AppLayout() {
                   </Tag>
                 ))}
               </Space>
-            </Space>
+            </Button>
           </Dropdown>
         </Header>
         <Content style={{ padding: screens.md ? '20px 24px 48px' : '12px 12px 32px' }}>
           <div style={{ maxWidth: 1320, margin: '0 auto' }}>
-            <Outlet />
+            <PersonalPreferences key={username} open={!!username && editingUser === username}
+              onClose={() => setEditingUser(null)}>
+              <Outlet />
+            </PersonalPreferences>
           </div>
         </Content>
       </Layout>

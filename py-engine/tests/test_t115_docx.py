@@ -64,8 +64,62 @@ def test_export_param_table_rows():
     assert len(tables) == 1, f"参数表应恰 1 张 7 列，实际 {len(tables)}"
     t = tables[0]
     assert len(t.rows) == 4  # 表头 + 3 参数
-    assert [c.text for c in t.rows[0].cells] == ["参数ID", "名称", "数值", "单位", "来源分类", "来源依据", "置信度"]
+    assert [c.text for c in t.rows[0].cells] == ["参数ID", "名称", "数值", "单位", "来源分类", "来源依据", "使用状态"]
+    assert [r.cells[6].text for r in t.rows[1:]] == ["公式推导","标准约束","估值待确认"]
+    assert any("high" in p.text for p in doc.paragraphs)
     assert t.cell(1, 0).text == "P-001" and t.cell(1, 4).text == "公式计算"
+
+
+def test_export_param_table_preserves_zero_but_leaves_missing_values_blank():
+    data = export_session_docx(
+        {"id": "s-zero", "title": "检验零值"},
+        {"parameters": [{"value": 0, "confidence": 0.0}, {"value": None}]},
+        ir3=None, ir4=None, ir2_version=1,
+    )
+    table = next(t for t in _reopen(data).tables if len(t.columns) == 7)
+    assert (table.cell(1, 2).text, table.cell(1, 6).text) == ("0", "需求指定")
+    assert (table.cell(2, 2).text, table.cell(2, 6).text) == ("", "未核实")
+
+
+def test_export_distinguishes_user_inputs_from_estimates_without_rewriting_validation():
+    refs = ["IR1.objectives", "IR1.inferred", "E1/manual", "E1/geometry", "proposed"]
+    labels = ["需求输入", "需求推断", "人工修订", "几何实测", "约束内提议"]
+    params = [dict(IR2["parameters"][-1], source_ref=ref) for ref in refs]
+    text = "5 个估算参数未经公式验证，请人工复核"
+    issues = [{"constraint_id": "CHK-EST-UNVERIFIED", "severity": "info", "message": text}]
+    doc = _reopen(export_session_docx(
+        {"id": "s-refs", "title": "核对来源"}, {"parameters": params},
+        ir3=None, ir4={"issues": issues}, ir2_version=1,
+    ))
+    table = next(t for t in doc.tables if len(t.columns) == 7)
+    assert [row.cells[4].text for row in table.rows[1:]] == labels
+    assert [row.cells[5].text for row in table.rows[1:]] == refs
+    paragraphs = [p.text for p in doc.paragraphs]
+    assert all(f"{label}（1 项）" in paragraphs for label in labels)
+    assert any("原校验记录" in p and "需求输入" in p for p in paragraphs)
+    assert doc.tables[-1].cell(1, 2).text == text
+    assert all(p["source_type"] == "estimated" for p in params)
+
+
+def test_report_page_width_headers_and_demo_scope():
+    from docx.shared import Mm
+
+    ir4 = dict(IR4, issues=[{"constraint_id": "CHK-STD-UNCOVERED", "severity": "unverified",
+                             "message": "外径 DEMO-STD-003 待复核"}])
+    doc = _reopen(export_session_docx(
+        {"id": "s-demo", "title": "设计"}, IR2, ir3=None, ir4=ir4, ir2_version=1,
+    ))
+    assert abs(doc.sections[-1].page_width - Mm(210)) < Mm(0.1)
+    cover, _, params, issues = doc.tables
+    assert "演示标准仅用于流程验证" in cover.rows[-1].cells[-1].text
+    assert any("演示标准仅用于流程验证" in p.text for p in doc.paragraphs)
+    assert "演示标准仅用于流程验证" not in _reopen(_export()).tables[0]._tbl.xml
+    for table in doc.tables[1:]:
+        assert not table.autofit
+        assert table.rows[0]._tr.xpath("./w:trPr/w:tblHeader")
+        assert abs(sum(c.width for c in table.columns) - Mm(174)) < Mm(0.1)
+    assert params.columns[5].width > 2 * params.columns[3].width
+    assert issues.columns[2].width > 4 * issues.columns[1].width
 
 
 def test_export_validation_chapter_content():
@@ -85,3 +139,23 @@ def test_export_missing_materials_honest():
     texts = [p.text for p in doc.paragraphs]
     assert any("IR2 尚未生成" in t for t in texts)
     assert any("IR4 校验报告尚未生成" in t for t in texts)
+
+def test_towfish_uses_sealed_model_dimensions_and_approval():
+    import base64
+    import json
+    from docgen.export_docx import _towfish_inputs
+    params = dict(body_radius=82, body_length=890, nose_cone_length=180, tail_cone_length=105,
+                  nose_tip_radius=9, tail_tip_radius=14, fin_chord=300, fin_half_span=160,
+                  fin_thickness=8, ring_outer_radius=22, ring_inner_radius=12, ring_width=11,
+                  ring_embed_length=21)
+    encoded = base64.b64encode(json.dumps(params).encode()).decode()
+    ir3 = {"reference_used": {"file": "towfish_recipe.py", "generation_source": "deterministic_recipe"},
+           "cadquery_script": f"_params = _json.loads(_base64.b64decode('{encoded}').decode('utf-8'))"}
+    doc = _reopen(export_session_docx({"title":"拖鱼", "project_name":"测试工程"}, IR2, ir3, IR4, 1,
+                                      combo={"annotations":{"annotations":["本版限流程演示"], "trace_id":"private-internal"}}))
+    assert "小端外径 18" in doc.tables[1].cell(1, 2).text
+    assert "小端外径 28" in doc.tables[1].cell(3, 2).text
+    assert any("本版限流程演示" in p.text for p in doc.paragraphs)
+    assert not any("private-internal" in p.text for p in doc.paragraphs)
+    assert _towfish_inputs({**ir3, "cadquery_script": "xyz"}) is None
+    assert _towfish_inputs({**ir3, "reference_used": {}}) is None

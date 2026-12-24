@@ -5,16 +5,17 @@ export const STAGE_LABEL: Record<string, string> = {
   A2: 'A2 方案生成',
   A3: 'A3 CAD 建模',
   A4: 'A4 合规校验',
-  A5: 'A5 知识沉淀',
-  gate1: '审阅关①（IR2）',
-  gate2: '审阅关②（IR3 + IR4）',
+  A5: 'A5 知识整理',
+  knowledge: '确认知识归档',
+  gate1: '确认参数方案',
+  gate2: '审阅模型与校验结果',
 }
 
 /** 审阅关编码 → 中文名（裁决历史等展示处，审查 P2-3）。 */
 export const GATE_LABEL: Record<string, string> = {
-  gate1: '审阅关①',
-  gate2: '审阅关②',
-  knowledge: '知识关',
+  gate1: '方案审阅',
+  gate2: '模型审阅',
+  knowledge: '知识归档',
 }
 
 export function gateLabel(gate?: string | null): string {
@@ -32,20 +33,26 @@ export const WRITEBACK_LABEL: Record<string, string> = {
 
 /** IR4 合规检查码 → 中文说明（审查反馈：CHK-* 裸码不可读；与 py-engine a4 agent 检查项一一对应）。 */
 export const IR4_CHECK_CN: Record<string, string> = {
-  'CHK-EST-UNVERIFIED': '估算参数未验证',
+  'CHK-PARAM-PENDING': '参数待补充或确认',
+  'CHK-PARAM-REVIEW': '设计条件与取值待核',
+  'CHK-RECIPE-COVERAGE': '配方尺寸覆盖情况',
+  'CHK-EST-UNVERIFIED': '待复核的输入与建议值',
   'CHK-FORMULA-RECOMPUTE': '公式重算偏差',
   'CHK-CASE-INTERVAL': '案例取值越界',
   'CHK-CASE-CONFLICT': '案例取值冲突',
   'CHK-STD-VIOLATION': '军标条款违规',
+  'CHK-STD-UNCOVERED': '条款缺少核对依据',
+  'CHK-GEO-NUM': '几何尺寸复核',
+  'CHK-GEO-NUM-SKIP': '尺寸未能复核',
   'CHK-STD-PENDING': '军标库未覆盖（待补）',
   'CHK-GEO-LINK': '特征未关联参数',
   'CHK-GEO-DUP-FEATURE': '重复几何特征',
   'CHK-GEO-SCRIPT': '建模脚本问题',
   'CHK-GEO-STEP': 'STEP 产物问题',
   // 语义检查器族（T15.3/T15.5，ADR-014 §4/§7）
-  'CHK-SEM-LENGTH': '长度语义核对',
-  'CHK-SEM-DIAMETER': '孔径语义核对',
-  'CHK-SEM-THICKNESS': '壁厚语义核对',
+  'CHK-SEM-LENGTH': '长度核对',
+  'CHK-SEM-DIAMETER': '直径核对',
+  'CHK-SEM-THICKNESS': '壁厚核对',
   'CHK-SEM-MAPPING': '映射未决（歧义/未匹配）',
 }
 
@@ -76,6 +83,7 @@ export const STATUS_TAG: Record<string, { color: string; text: string }> = {
   running: { color: 'processing', text: '运行中' },
   paused: { color: 'warning', text: '待审阅' },
   completed: { color: 'success', text: '已完成' },
+  degraded: { color: 'warning', text: '部分完成' },
   failed: { color: 'error', text: '失败' },
 }
 

@@ -1,3 +1,4 @@
+import { ConfirmSwitch } from './ConfirmSwitch'
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { App, Button, Card, Form, Input, InputNumber, Modal, Space, Switch, Table, Typography } from 'antd'
@@ -34,7 +35,8 @@ export function ProvidersTab() {
     { title: '模型', dataIndex: 'model', width: 220, render: (v) => <span style={{ fontFamily: 'monospace', fontSize: 11.5 }}>{v ?? '—'}</span> },
     { title: '优先级', dataIndex: 'priority', width: 80 },
     { title: 'Key', width: 120, render: (_, r) => <span style={{ fontFamily: 'monospace', fontSize: 11.5 }}>{(r as unknown as { api_key_masked?: string }).api_key_masked ?? '****'}</span> },
-    { title: '启用', dataIndex: 'enabled', width: 80, render: (v, r) => <Switch size="small" checked={!!v} disabled={!isAdmin} onChange={(on) => toggle(r, on)} /> },
+    { title: '启用', dataIndex: 'enabled', width: 80, render: (v, r) => <ConfirmSwitch name={r.name} checked={!!v} disabled={!isAdmin}
+      description="修改将影响后续任务可用的模型服务。" onConfirm={on => toggle(r, on)} /> },
     {
       title: '', key: 'edit', width: 70,
       render: (_, r) => <Button size="small" type="text" disabled={!isAdmin} onClick={() => { setEditing(r); form.setFieldsValue({ ...r }) }}>编辑</Button>,

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agents.a4_validation.agent import A4Agent
 
 PARAM = {"id": "P-001", "name": "湿端段直径", "value": 54, "unit": "mm",
-         "source_type": "case", "source_ref": "K-1", "derivation": "d", "trace_id": "tr-1"}
+         "source_type": "estimated", "source_ref": "E1/manual", "derivation": "设计人员确认", "trace_id": "tr-1"}
 
 
 def _feature(linked, bbox=None, dim=None, fid="F-001"):
@@ -59,6 +59,16 @@ def test_within_tolerance_is_info_and_pass():
     assert ir4["overall"] == "pass"
     msg = next(i["message"] for i in ir4["issues"] if i["constraint_id"] == "CHK-GEO-NUM")
     assert "54" in msg and "0.93%" in msg
+
+
+def test_geometry_match_cannot_confirm_a_literature_value():
+    """同一尺寸满足几何容差也不能代替设计人员确认。"""
+    case = dict(PARAM, source_type="case", source_ref="K-1", derivation="文献记录")
+    ir3 = _ir3([_feature("P-001", bbox=[54.5, 54.5, 480.0], dim=0)], EXTRACTED)
+    ir4 = A4Agent().run({"parameters": [case]}, ir3)
+    assert ("CHK-GEO-NUM", "info") in _codes(ir4["issues"])
+    assert ("CHK-PARAM-PENDING", "unverified") in _codes(ir4["issues"])
+    assert ir4["overall"] == "incomplete"
 
 
 def test_over_tolerance_is_error_and_fail():

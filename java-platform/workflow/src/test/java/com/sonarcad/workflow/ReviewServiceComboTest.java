@@ -122,7 +122,7 @@ class ReviewServiceComboTest {
         assertEquals("覆冰工况缺失", policy.path("unresolved").get(0).path("ref").asText());
         // 被审主快照 = 组合内 IR3（二者永不分叉）
         assertEquals("IR3-3", record.getIrSnapshotId());
-        verify(sessionService).resumeFromGate("s1", "A5");
+        verify(sessionService).resumeFromGate("s1", "gate2", "A5");
         verify(taskPublisher).publishA5Task("s1");
     }
 
@@ -136,7 +136,7 @@ class ReviewServiceComboTest {
                 () -> service.decide("s1", "gate2", "approved", null, null, null, "r",
                         null, null, null, null));
         assertTrue(exc.getReason().contains("显式人工例外"), exc.getReason());
-        verify(sessionService, never()).resumeFromGate(any(), any());
+        verify(sessionService, never()).resumeFromGate(any(), any(), any());
         verify(taskPublisher, never()).publishA5Task(any());
         verify(reviewRecordMapper, never()).insert(any(ReviewRecordEntity.class));
     }
@@ -219,44 +219,37 @@ class ReviewServiceComboTest {
     }
 
     @Test
-    void gate2ApproveWithMissingIr4RecordsHonestCombo() throws Exception {
-        // T14.5 语义：IR4 无任何版本（异常路径）→ 不阻断批准，组合如实记 missing + unresolved
-        when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate2"));
-        when(irSnapshotMapper.selectOne(any()))
-                .thenReturn(snapshot("IR2", 1, "{}"))
-                .thenReturn(snapshot("IR3", 1, "{}"))
-                .thenReturn(null)          // latestValidSnapshot IR4 → 无有效版
-                .thenReturn(null);         // latestSnapshot IR4 → 无任何版本
-
-        service.decide("s1", "gate2", "approved", null, null, null, "r", null, null, null, null);
-
-        JsonNode meta = JSON.readTree(capturedRecord().getMetadata());
-        assertFalse(meta.path("snapshot_combo").has("IR4"), "IR4 缺失 → 组合不含该条目（诚实缺省）");
-        assertEquals("missing", meta.path("combo_policy").path("ir4_overall").asText());
-        assertEquals("IR4", meta.path("combo_policy").path("unresolved").get(0).path("source").asText());
-        verify(sessionService).resumeFromGate("s1", "A5");
+    void gate2RejectsMissingIr4() {
+        assertRevalidationRequired(null);
     }
 
     @Test
-    void gate2ApproveWithInvalidatedIr4RecordsHonestComboNoExceptionNeeded() throws Exception {
-        // T14.5 微调定稿失效语义：IR4 最新版已失效 → 组合记 valid=false + ir4_overall=invalidated，
-        // 批准不阻断、无需例外（失效报告的 fail 结论不再治理当前批准）
-        when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate2"));
-        IrSnapshotEntity stale = snapshot("IR4", 1, ir4Of("fail"));
+    void gate2RejectsInvalidatedIr4() {
+        IrSnapshotEntity stale = snapshot("IR4", 1, ir4Of("pass"));
         stale.setInvalidatedAt(java.time.OffsetDateTime.now());
-        when(irSnapshotMapper.selectOne(any()))
-                .thenReturn(snapshot("IR2", 1, "{}"))
-                .thenReturn(snapshot("IR3", 1, "{}"))
-                .thenReturn(null)          // latestValidSnapshot IR4 → 无有效版
-                .thenReturn(stale);        // latestSnapshot IR4 → 失效行
+        assertRevalidationRequired(stale);
+    }
 
-        service.decide("s1", "gate2", "approved", null, null, null, "r", null, null, null, null);
+    @Test
+    void gate2RejectsReportOlderThanModel() {
+        IrSnapshotEntity stale = snapshot("IR4", 1, ir4Of("pass"));
+        org.springframework.test.util.ReflectionTestUtils.setField(stale, "createdAt", java.time.OffsetDateTime.now().minusHours(1));
+        assertRevalidationRequired(stale);
+    }
 
-        JsonNode meta = JSON.readTree(capturedRecord().getMetadata());
-        assertEquals(false, meta.path("snapshot_combo").path("IR4").path("valid").asBoolean());
-        assertEquals("invalidated", meta.path("combo_policy").path("ir4_overall").asText());
-        assertTrue(meta.path("combo_policy").path("exception").isNull());
-        assertTrue(meta.path("combo_policy").path("unresolved").get(0).path("ref").asText().contains("已失效"));
+    private void assertRevalidationRequired(IrSnapshotEntity report) {
+        when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate2"));
+        IrSnapshotEntity currentModel = snapshot("IR3", 2, "{}");
+        org.springframework.test.util.ReflectionTestUtils.setField(currentModel, "createdAt", java.time.OffsetDateTime.now());
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 1, "{}"))
+                .thenReturn(currentModel).thenReturn(report);
+        ResponseStatusException exc = assertThrows(ResponseStatusException.class,
+                () -> service.decide("s1", "gate2", "approved", null, null, null, "r",
+                        null, null, null, null));
+        assertEquals(409, exc.getStatusCode().value());
+        assertTrue(exc.getReason().contains("重新校验"));
+        verify(reviewRecordMapper, never()).insert(any(ReviewRecordEntity.class));
+        verify(sessionService, never()).resumeFromGate("s1", "gate2", "A5");
     }
 
     @Test
@@ -268,7 +261,6 @@ class ReviewServiceComboTest {
         when(irSnapshotMapper.selectOne(any()))
                 .thenReturn(snapshot("IR2", 1, "{}"))
                 .thenReturn(snapshot("IR3", 1, "{}"))
-                .thenReturn(null)
                 .thenReturn(stale);
 
         assertThrows(IllegalArgumentException.class,
@@ -283,7 +275,7 @@ class ReviewServiceComboTest {
         // 驳回路径：被审 IR3 →（resolveRework）IR4 suggestion 推断
         when(irSnapshotMapper.selectOne(any()))
                 .thenReturn(snapshot("IR3", 1, "{}"))
-                .thenReturn(snapshot("IR4", 1, ir4Of("fail")));
+                .thenReturn(snapshot("IR2", 1, "{}"));
 
         service.decide("s1", "gate2", "rejected", List.of("驳回"), "A3", null, "r", null,
                 null, null, null);
@@ -296,7 +288,7 @@ class ReviewServiceComboTest {
     @Test
     void gate1ApproveUnaffectedByCombo() {
         when(sessionMapper.selectById("s1")).thenReturn(session("paused", "gate1"));
-        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 1, "{}"));
+        when(irSnapshotMapper.selectOne(any())).thenReturn(snapshot("IR2", 1, "{\"parameters\":[{\"value\":20,\"source_type\":\"estimated\",\"source_ref\":\"E1/manual\"}]}"));
 
         service.decide("s1", "gate1", "approved", null, null, null, "r", null, null, null, null);
 

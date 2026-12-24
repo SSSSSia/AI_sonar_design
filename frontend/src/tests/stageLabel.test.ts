@@ -4,13 +4,14 @@ import { checkLabel } from '../lib/stageLabel'
 
 describe('checkLabel CHK-SEM 族', () => {
   it('语义检查器族四码 → 中文（T15.3/T15.5）', () => {
-    expect(checkLabel('CHK-SEM-LENGTH')).toBe('长度语义核对')
-    expect(checkLabel('CHK-SEM-DIAMETER')).toBe('孔径语义核对')
-    expect(checkLabel('CHK-SEM-THICKNESS')).toBe('壁厚语义核对')
+    expect(checkLabel('CHK-SEM-LENGTH')).toBe('长度核对')
+    expect(checkLabel('CHK-SEM-DIAMETER')).toBe('直径核对')
+    expect(checkLabel('CHK-SEM-THICKNESS')).toBe('壁厚核对')
     expect(checkLabel('CHK-SEM-MAPPING')).toBe('映射未决（歧义/未匹配）')
   })
 
-  it('存量 CHK-* 码不回潮', () => {
+  it('输入与估算合并提示，保留既有检查码', () => {
+    expect(checkLabel('CHK-EST-UNVERIFIED')).toBe('待复核的输入与建议值')
     expect(checkLabel('CHK-GEO-LINK')).toBe('特征未关联参数')
     expect(checkLabel('CHK-STD-VIOLATION')).toBe('军标条款违规')
   })

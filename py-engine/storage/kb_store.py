@@ -52,22 +52,16 @@ def get_document(doc_id: str) -> Optional[dict[str, Any]]:
         return cur.fetchone()
 
 
-def list_documents(limit: int = 100) -> list[dict[str, Any]]:
-    with _connect() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT * FROM kb_documents ORDER BY created_at DESC LIMIT %s", (limit,)
-        )
-        return cur.fetchall()
-
-
 def update_document(doc_id: str, **fields: Any) -> None:
     """白名单字段更新（status/parsed_units/page_count/section_count/ocr_pending/error）。"""
-    allowed = {"status", "parsed_units", "page_count", "section_count", "ocr_pending", "error"}
+    allowed = {"status", "parsed_units", "page_count", "section_count", "ocr_pending", "error", "build_detail"}
     patch = {k: v for k, v in fields.items() if k in allowed}
     if not patch:
         return
     if "parsed_units" in patch and isinstance(patch["parsed_units"], (list, dict)):
         patch["parsed_units"] = json.dumps(patch["parsed_units"], ensure_ascii=False)
+    if "build_detail" in patch:
+        patch["build_detail"] = json.dumps(patch["build_detail"], ensure_ascii=False)
     sets = ", ".join(f"{k} = %s" for k in patch)
     values = list(patch.values()) + [doc_id]
     with _connect() as conn, conn.cursor() as cur:
@@ -199,7 +193,13 @@ def list_documents(limit: int = 100, base_id: Optional[str] = None,
                    doc_ids: Optional[list[str]] = None) -> list[dict[str, Any]]:
     """文档列表。base_id=按归属过滤；unassigned=True 只看无归属（未归库）；
     doc_ids=按文档集合过滤（kb_scope 用，仅内部）；行带 bases（归属标签列表）。"""
-    sql = """SELECT d.* FROM kb_documents d"""
+    sql = """SELECT d.doc_id, d.filename, d.format, d.status, d.created_at AS uploaded_at,
+                d.created_at, d.ocr_pending, d.page_count, d.section_count, d.build_detail, d.error,
+                d.size_bytes, d.updated_at,
+                (SELECT count(*) FROM kb_chunks c WHERE c.doc_id=d.doc_id) AS chunks,
+                (SELECT count(*) FROM kb_extractions e WHERE e.doc_id=d.doc_id) AS extractions,
+                (SELECT count(*) FROM kb_extractions e WHERE e.doc_id=d.doc_id AND e.status='pending') AS pending
+             FROM kb_documents d"""
     where: list[str] = []
     params: list[Any] = []
     if base_id is not None:

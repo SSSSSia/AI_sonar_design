@@ -10,6 +10,9 @@ import com.sonarcad.workflow.statemachine.PipelineStatus;
 import com.sonarcad.workflow.statemachine.PipelineTransitions;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.OffsetDateTime;
@@ -59,6 +62,12 @@ public class SessionService {
     public DesignSessionEntity create(String projectId, String title, String requirement,
                                       java.util.List<String> kbIds,
                                       java.util.List<AttachmentRef> attachments, String createdBy) {
+        return create(projectId, title, requirement, kbIds, attachments, createdBy, java.util.List.of());
+    }
+
+    DesignSessionEntity create(String projectId, String title, String requirement,
+                               java.util.List<String> kbIds, java.util.List<AttachmentRef> attachments,
+                               String createdBy, java.util.List<ProjectMemoryService.Memory> selected) {
         DesignSessionEntity s = new DesignSessionEntity();
         s.setProjectId(projectId);
         s.setTitle(title);
@@ -74,7 +83,7 @@ public class SessionService {
             ir0.setIrType("IR0");
             ir0.setVersion(1);
             ir0.setSchemaVersion("v1");
-            ir0.setContent(serializeIr0(requirement, attachments));
+            ir0.setContent(serializeIr0(requirement, attachments, selected));
             ir0.setCreatedBy("user");
             irSnapshotMapper.insert(ir0);
         }
@@ -122,12 +131,16 @@ public class SessionService {
         return sb.append("]").toString();
     }
 
-    private String serializeIr0(String requirement, java.util.List<AttachmentRef> attachments) {
+    private String serializeIr0(String requirement, java.util.List<AttachmentRef> attachments,
+                                java.util.List<ProjectMemoryService.Memory> selected) {
         try {
             // T18.5 加法演进（ADR-017）：attachments 非空才放键——旧形态（纯 raw_text）逐字节保留；
             // Map.of 不收 null 值，故用 LinkedHashMap 分 key 构造
             java.util.Map<String, Object> ir0 = new java.util.LinkedHashMap<>();
             ir0.put("raw_text", requirement);
+            if (!selected.isEmpty()) {
+                ir0.put("memory_refs", selected.stream().map(ProjectMemoryService.Memory::reference).toList());
+            }
             if (attachments != null && !attachments.isEmpty()) {
                 ir0.put("attachments", attachments);
             }
@@ -304,31 +317,12 @@ public class SessionService {
     public DesignSessionEntity fireEvent(String id, PipelineEvent event) {
         DesignSessionEntity s = get(id);
 
-        // STAGE_DONE：worker 中间阶段完成回调——固定管线续派（A-01/A-05），不改会话状态。
-        // worker 落快照时先写 current_stage 再回调，故此处 stage 即"刚完成的 Agent"。
-        // T2.2 审阅关接线：A2 后暂停 gate1、A4 后暂停 gate2（每份新产物都须人工过闸，PHASE-002 §2.1）。
+        // 阶段完成必须绑定 Worker 写入的具体版本，不能根据收到消息时的会话阶段猜测。
         if (event == PipelineEvent.STAGE_DONE) {
-            String stage = s.getCurrentStage();
-            if ("A1".equals(stage)) {
-                taskPublisher.publishA2Task(id);
-                notifyClient.publish(id, NotifyMessages.taskProgress("A2", "running",
-                        NotifyMessages.stageProgress("A2"), "A2 方案生成中"));
-            } else if ("A2".equals(stage)) {
-                if ("gate1".equals(s.getCurrentStage()) && "paused".equals(s.getPipelineStatus())) {
-                    return s; // T10.2 压测返修：broker 抖动致 acks_late 重投时 STAGE_DONE 重复回调，幂等返回
-                }
-                pauseAtGate(id, "gate1");
-            } else if ("A3".equals(stage)) {
-                taskPublisher.publishA4Task(id);
-                notifyClient.publish(id, NotifyMessages.taskProgress("A4", "running",
-                        NotifyMessages.stageProgress("A4"), "A4 合规校验中"));
-            } else if ("A4".equals(stage)) {
-                if ("gate2".equals(s.getCurrentStage()) && "paused".equals(s.getPipelineStatus())) {
-                    return s; // 同上：重复回调幂等
-                }
-                pauseAtGate(id, "gate2");
-            }
-            return s;
+            throw stale("请随完成事件提供产出阶段和版本");
+        }
+        if (event == PipelineEvent.RESUME && atDesignGate(s)) {
+            throw stale("请通过审阅操作继续，不能直接恢复审阅关");
         }
 
         // RETRY（阶段 5 验收反馈）：失败会话按 current_stage 重派；转移前先校验阶段可派发，
@@ -353,7 +347,9 @@ public class SessionService {
         if (event == PipelineEvent.START) patch.setCurrentStage("A1");
         int updated = mapper.update(patch, new LambdaQueryWrapper<DesignSessionEntity>()
                 .eq(DesignSessionEntity::getId, id)
-                .eq(DesignSessionEntity::getPipelineStatus, current.name()));
+                .eq(DesignSessionEntity::getPipelineStatus, current.name())
+                .eq(s.getCurrentStage() != null, DesignSessionEntity::getCurrentStage, s.getCurrentStage())
+                .isNull(s.getCurrentStage() == null, DesignSessionEntity::getCurrentStage));
         if (updated == 0) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "状态已被并发修改，请重试");
         }
@@ -374,7 +370,11 @@ public class SessionService {
                     "paused", NotifyMessages.stageProgress(stage), "已手动暂停"));
         } else if (event == PipelineEvent.RETRY) {
             String stage = s.getCurrentStage();
-            switch (stage) {
+            int n = stage.charAt(1) - '0';
+            String reviewId = n <= 3 ? mapper.pendingRework(id, stage, "IR" + (n - 1), "IR" + n) : null;
+            if (reviewId != null) {
+                taskPublisher.publishRework(id, stage, reviewId);
+            } else switch (stage) {
                 case "A1" -> taskPublisher.publishA1Task(id);
                 case "A2" -> taskPublisher.publishA2Task(id);
                 case "A3" -> taskPublisher.publishA3Task(id);
@@ -389,47 +389,124 @@ public class SessionService {
         return s;
     }
 
+    private static boolean atDesignGate(DesignSessionEntity s) {
+        return "gate1".equals(s.getCurrentStage()) || "gate2".equals(s.getCurrentStage());
+    }
+
     public Map<String, Object> allowedEvents(String id) {
-        return Map.of("events", PipelineTransitions.allowedEvents(
-                PipelineStatus.valueOf(get(id).getPipelineStatus())));
+        var s = get(id);
+        return Map.of("events", atDesignGate(s) ? java.util.Set.of() : PipelineTransitions.allowedEvents(
+                PipelineStatus.valueOf(s.getPipelineStatus())));
     }
 
     /**
-     * 审阅关暂停（T2.2）：running → paused + current_stage=gate，单次乐观更新。
-     * 复用现有 paused/PAUSE 语义（无新增状态/事件）；恢复由审阅裁决驱动（ReviewService）。
+     * 正常 Worker 回调与人工对账共用。先锁会话，后读最新快照，锁序与审阅/修订一致。
+     * 仅确认当前已完成阶段，A2/A4 不派发后续任务，必须停在相应审阅关。
+     * RabbitMQ 和数据库没有共同事务，网络中断造成的投递结果不明仍需运维核查。
      */
-    public DesignSessionEntity pauseAtGate(String id, String gate) {
-        DesignSessionEntity patch = new DesignSessionEntity();
-        patch.setPipelineStatus(PipelineStatus.paused.name());
-        patch.setCurrentStage(gate);
-        // T10.2 压测返修：worker 重投场景下 py 的 update_stage 可能把 current_stage 写回 Agent 阶段
-        // （paused+A2），此时须允许重挂闸门自愈；已在目标闸则幂等跳过（不再 409 卡死驱动方）。
-        int updated = mapper.update(patch, new LambdaQueryWrapper<DesignSessionEntity>()
-                .eq(DesignSessionEntity::getId, id)
-                .in(DesignSessionEntity::getPipelineStatus,
-                        PipelineStatus.running.name(), PipelineStatus.paused.name())
-                .ne(DesignSessionEntity::getCurrentStage, gate));
-        if (updated == 0) {
-            return get(id); // 已在目标闸（重复回调），幂等返回现态
+    @Transactional
+    public DesignSessionEntity finishStage(String id, String stage, Integer version, boolean recovery) {
+        if (stage == null || !stage.matches("A[1-4]") || version == null || version < 1) {
+            throw stale("请提供产出阶段 A1–A4 和有效快照版本");
         }
+        mapper.lockForDecision(id);
         DesignSessionEntity s = get(id);
-        s.setPipelineStatus(PipelineStatus.paused.name());
-        s.setCurrentStage(gate);
-        String irType = "gate1".equals(gate) ? "IR2" : "IR3";
-        notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(gate), "paused",
-                NotifyMessages.stageProgress(gate), "等待人工裁决"));
-        notifyClient.publish(id, NotifyMessages.reviewRequest(gate, irType,
-                latestVersion(id, irType), s.getTitle()));
+        String status = s.getPipelineStatus();
+        String next = switch (stage) {
+            case "A1" -> "A2";
+            case "A2" -> "gate1";
+            case "A3" -> "A4";
+            default -> "gate2";
+        };
+        boolean gate = next.startsWith("gate");
+        boolean sameStage = stage.equals(s.getCurrentStage());
+        boolean repeat = !recovery && next.equals(s.getCurrentStage());
+        boolean paused = "paused".equals(status);
+        if ((!sameStage && !repeat) || (!"running".equals(status) && !paused)) {
+            throw stale("会话已切换阶段或停止，请刷新");
+        }
+
+        Map<String, IrSnapshotEntity> heads = new java.util.HashMap<>();
+        for (var row : irSnapshotMapper.latestHeads(id)) {
+            if (row.getInvalidatedAt() == null) heads.put(row.getIrType(), row);
+        }
+        int n = stage.charAt(1) - '0';
+        IrSnapshotEntity output = heads.get("IR" + n);
+        if (output == null || !stage.equals(output.getCreatedBy()) || !version.equals(output.getVersion())) {
+            throw stale("未找到该阶段最新有效产物，请刷新并核对版本");
+        }
+        // 人工对账先于正常回调时，后到的同版本回调仅确认，不重复发消息。
+        if (repeat) return s;
+        for (int i = n + 1; i <= 5; i++) {
+            if (heads.containsKey("IR" + i)) throw stale("已有下游产物，不能重复推进");
+        }
+        checkInput(heads.get("IR" + (n - 1)), output);
+        if (n == 4) checkInput(heads.get("IR2"), output);
+        if (paused) {
+            // 微调正向联动在 paused 下由已修订 IR2 派发 A3，再复验、重挂 gate2。
+            // 其他暂停只允许回到审阅关，不允许人工暂停后继续执行新任务。
+            if (!gate && !(n == 3 && "e1_forward".equals(heads.get("IR2").getCreatedBy()))) {
+                throw stale("手动暂停的会话不能续派，请先恢复运行");
+            }
+        } else if (n >= 3 && !irSnapshotMapper.authorizedModelInput(id, heads.get("IR2").getId())) {
+            throw stale("当前方案缺少匹配的审阅记录，不能恢复建模或校验");
+        }
+
+        // 在首次续派时即占用下一阶段，不再等下游 Worker 启动后才切换。
+        DesignSessionEntity patch = new DesignSessionEntity();
+        patch.setCurrentStage(next);
+        patch.setPipelineStatus(gate ? "paused" : status);
+        if (mapper.update(patch, new LambdaQueryWrapper<DesignSessionEntity>()
+                .eq(DesignSessionEntity::getId, id)
+                .eq(DesignSessionEntity::getCurrentStage, stage)
+                .eq(DesignSessionEntity::getPipelineStatus, status)) != 1) {
+            throw stale("阶段已被其他操作推进，请刷新");
+        }
+        s.setCurrentStage(next);
+        s.setPipelineStatus(patch.getPipelineStatus());
+        if (n == 1) taskPublisher.publishA2Task(id);
+        if (n == 3) taskPublisher.publishA4Task(id);
+        // mq 同步抛错会回滚阶段更新。仅在提交后推送进度，避免客户端读到旧版本。
+        String reviewed = n == 2 ? "IR2" : "IR3";
+        afterCommit(() -> {
+            notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(next),
+                    gate ? "paused" : "running", NotifyMessages.stageProgress(next),
+                    gate ? "等待人工裁决" : (n == 1 ? "A2 方案生成中" : "A4 合规校验中")));
+            if (gate) notifyClient.publish(id, NotifyMessages.reviewRequest(next, reviewed,
+                    String.valueOf(heads.get(reviewed).getVersion()), s.getTitle()));
+        });
         return s;
     }
 
+    private static void checkInput(IrSnapshotEntity input, IrSnapshotEntity output) {
+        if (input == null || input.getCreatedAt() == null || output.getCreatedAt() == null
+                || output.getCreatedAt().isBefore(input.getCreatedAt())) {
+            throw stale("上游输入已变化或失效，请重新核对任务版本");
+        }
+    }
+
+    private static ResponseStatusException stale(String reason) {
+        return new ResponseStatusException(HttpStatus.CONFLICT, reason);
+    }
+
+    private static void afterCommit(Runnable action) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            action.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override public void afterCommit() { action.run(); }
+        });
+    }
+
     /** 审阅关恢复（T2.2）：paused → running + current_stage=下一棒，乐观更新（并发双裁决在此收敛 409）。 */
-    public void resumeFromGate(String id, String nextStage) {
+    public void resumeFromGate(String id, String gate, String nextStage) {
         DesignSessionEntity patch = new DesignSessionEntity();
         patch.setPipelineStatus(PipelineStatus.running.name());
         patch.setCurrentStage(nextStage);
         int updated = mapper.update(patch, new LambdaQueryWrapper<DesignSessionEntity>()
                 .eq(DesignSessionEntity::getId, id)
+                .eq(DesignSessionEntity::getCurrentStage, gate)
                 .eq(DesignSessionEntity::getPipelineStatus, PipelineStatus.paused.name()));
         if (updated == 0) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
@@ -439,13 +516,4 @@ public class SessionService {
                 NotifyMessages.stageProgress(nextStage), null));
     }
 
-    private String latestVersion(String sessionId, String irType) {
-        IrSnapshotEntity latest = irSnapshotMapper.selectList(new LambdaQueryWrapper<IrSnapshotEntity>()
-                        .eq(IrSnapshotEntity::getSessionId, sessionId)
-                        .eq(IrSnapshotEntity::getIrType, irType)
-                        .orderByDesc(IrSnapshotEntity::getVersion)
-                        .last("LIMIT 1"))
-                .stream().findFirst().orElse(null);
-        return latest == null ? "0" : String.valueOf(latest.getVersion());
-    }
 }

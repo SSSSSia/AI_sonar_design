@@ -28,6 +28,9 @@ export function useSessionSockets(sids: string[]) {
         (m) => {
           if (m.type === 'task_progress') {
             useProgressStore.getState().upsert(m.session_id, m.payload)
+            if (['paused','completed','failed'].includes(m.payload.status)) {
+              void queryClient.invalidateQueries({ queryKey: ['session', m.session_id] })
+            }
           } else if (m.type === 'review_request') {
             // key 与服务端 client_key 同构（T11.1）：登录拉取合并时按 key 去重
             useNotifyStore.getState().add({
@@ -37,6 +40,7 @@ export function useSessionSockets(sids: string[]) {
               sessionId: m.session_id,
               key: `${m.session_id}|review_request|${m.timestamp}`,
             })
+            void queryClient.invalidateQueries({ queryKey: ['session', m.session_id] })
             void queryClient.invalidateQueries({ queryKey: ['sessions'] })
           } else if (m.type === 'alert') {
             // 系统告警（T10.1c 桥接信封，T11.1 起落库；实时项同样进通知中心）

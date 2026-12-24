@@ -29,7 +29,7 @@ def patched(monkeypatch):
         "session": {"id": "s-1", "pipeline_status": "paused", "current_stage": "gate2"},
         "ir2": {"design_document": "# 方案", "parameters": [
             {"id": "P-001", "name": "缆长", "value": 100, "unit": "mm", "source_type": "estimated",
-             "source_ref": "", "derivation": "len=100 mm", "confidence": "medium", "trace_id": "t"},
+             "source_ref": "IR1.objectives", "derivation": "len=100 mm", "confidence": "medium", "trace_id": "t"},
         ]},
         "depth": 0,
         "dispatched": [],

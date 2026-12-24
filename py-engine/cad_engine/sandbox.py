@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import subprocess
 import sys
 import tempfile
@@ -86,6 +87,17 @@ if __name__ == "__main__":
 '''
 
 
+def _execution_env() -> dict[str, str]:
+    # Child code does not need cloud tokens, application credentials or DB URLs.
+    keep = {
+        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PATH",
+        "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TMP", "TEMP", "TMPDIR",
+        "LANG", "LC_ALL", "VIRTUAL_ENV", "CONDA_PREFIX", "PYTHONUTF8", "PYTHONIOENCODING",
+        "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+    }
+    return {k: v for k, v in os.environ.items() if k.upper() in keep}
+
+
 def run_in_subprocess(code: str, time_limit_s: int = DEFAULT_TIME_LIMIT_S) -> dict:
     """在隔离子进程中执行生成脚本。
 
@@ -102,6 +114,7 @@ def run_in_subprocess(code: str, time_limit_s: int = DEFAULT_TIME_LIMIT_S) -> di
         proc = subprocess.run(
             [sys.executable, "-c", _PRELUDE, str(script_path), str(output_dir)],
             cwd=str(workdir),
+            env=_execution_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",

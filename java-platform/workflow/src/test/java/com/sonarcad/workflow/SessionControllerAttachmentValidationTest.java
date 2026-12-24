@@ -26,7 +26,8 @@ class SessionControllerAttachmentValidationTest {
         when(service.create(any(), any(), any(), any(), any(), any()))
                 .thenReturn(new com.sonarcad.workflow.session.DesignSessionEntity());
         return new SessionController(service, mock(SessionCleanupService.class),
-                mock(AuditRecorder.class), mock(ProjectVisibilityMapper.class));
+                mock(AuditRecorder.class), mock(ProjectVisibilityMapper.class),
+                mock(com.sonarcad.workflow.session.ProjectMemoryService.class));
     }
 
     @Test
@@ -34,7 +35,7 @@ class SessionControllerAttachmentValidationTest {
         SessionController c = controllerWithMockDeps();
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
                 () -> c.create(new CreateSessionRequest("p-1", "标题", "需求", null,
-                        java.util.List.of(new AttachmentRef("step-models", "0123456789abcdef/a.step", null))),
+                        java.util.List.of(new AttachmentRef("step-models", "0123456789abcdef/a.step", null)), null),
                         "u1", "admin", null));
         assertTrue(ex.getMessage().contains("session-attachments"));
     }
@@ -44,7 +45,7 @@ class SessionControllerAttachmentValidationTest {
         SessionController c = controllerWithMockDeps();
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
                 () -> c.create(new CreateSessionRequest("p-1", "标题", "需求", null,
-                        java.util.List.of(new AttachmentRef("session-attachments", "../etc/passwd", null))),
+                        java.util.List.of(new AttachmentRef("session-attachments", "../etc/passwd", null)), null),
                         "u1", "admin", null));
         assertTrue(ex.getMessage().contains("object_key"));
     }
@@ -55,7 +56,7 @@ class SessionControllerAttachmentValidationTest {
         AttachmentRef ok = new AttachmentRef("session-attachments", "0123456789abcdef/a.png", null);
         IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
                 () -> c.create(new CreateSessionRequest("p-1", "标题", "需求", null,
-                        java.util.List.of(ok, ok, ok, ok)), "u1", "admin", null));
+                        java.util.List.of(ok, ok, ok, ok), null), "u1", "admin", null));
         assertTrue(ex.getMessage().contains("最多 3 张"));
     }
 
@@ -64,7 +65,7 @@ class SessionControllerAttachmentValidationTest {
         SessionController c = controllerWithMockDeps();
         jakarta.servlet.http.HttpServletRequest req = mock(jakarta.servlet.http.HttpServletRequest.class);
         var resp = c.create(new CreateSessionRequest("p-1", "标题", "需求", null,
-                        java.util.List.of(new AttachmentRef("session-attachments", "0123456789abcdef/a.png", null))),
+                        java.util.List.of(new AttachmentRef("session-attachments", "0123456789abcdef/a.png", null)), null),
                 "u1", "admin", req);
         assertNotNull(resp);
     }

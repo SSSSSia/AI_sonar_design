@@ -22,7 +22,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from api.authz import require_user, require_writer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from fastapi.responses import Response
 
 from api.authz import require_user
@@ -123,8 +123,11 @@ def download(sid: str, kind: str = Query(..., pattern="^(step|script)$"),
         from datetime import timedelta
 
         ref = ir3["step_file"]
-        url = _minio().presigned_get_object(ref["bucket"], ref["object_key"], expires=timedelta(minutes=15))
-        filename = ref["object_key"].split("/")[-1] or f"ir3_v{version or 0}.step"
+        filename = f"sonar_model_v{version or 0}.step"
+        url = _minio().presigned_get_object(
+            ref["bucket"], ref["object_key"], expires=timedelta(minutes=15),
+            response_headers={"response-content-disposition": f'attachment; filename="{filename}"'},
+        )
         return {"url": url, "filename": filename, "expires_in": 900,
                 "sha256": ref.get("sha256")}
     # 脚本直接用 IR3 内容（不依赖对象存储键约定）
@@ -291,6 +294,7 @@ def _resolve_export_sources(sid: str, record_id: str | None) -> dict[str, Any]:
 
     combo_info = {
         "record_id": record["id"],
+        "annotations": record.get("annotations") or [],
         "decided_at": record.get("decided_at"),
         "snapshot_combo": {t: {"version": snaps[t]["version"], "snapshot_id": snaps[t]["id"],
                                "content_sha256": combo[t].get("content_sha256"),
@@ -377,57 +381,47 @@ class Ir1ObjectiveIn(BaseModel):
 
 class Ir1RevisionBody(BaseModel):
     objectives: list[Ir1ObjectiveIn]
-    missing_items: list[str] = []
+    missing_items: list[str] = Field(default_factory=list)
     reason: str | None = None
+    expected_ir1_version: int | None = Field(default=None, strict=True, gt=0)
+    expected_ir2_version: int | None = Field(default=None, strict=True, gt=0)
 
 
 @router.post("/sessions/{sid}/irs/IR1/revisions")
 def revise_ir1(sid: str, req: Ir1RevisionBody, user: str = Depends(require_writer)) -> dict[str, Any]:
-    """IR1 需求人工核对修订（T12.3，P2-10，设计 §5.1）：人工修订目标/缺失项后追加 IR1 新版本
-    （created_by=user，A-12 不可变），定向失效下游并重跑 A2——复用局部回环，不重跑 A1 解析。
-
-    编辑窗口：running@A2（解析完、gate1 前）与 paused@gate1——其他状态 409（A-16 口径）。"""
-    import copy
-
+    """方案审阅暂停时按 IR1 和 IR2 版本修订需求，提交成功后重新派发 A2。"""
+    from ir_contract import IrContractError
     from worker.tasks import a2_task
 
-    session = ir_store.get_session(sid)
-    if session is None:
-        raise HTTPException(status_code=404, detail=f"设计会话不存在: {sid}")
-    st, stage = session.get("pipeline_status"), session.get("current_stage")
-    editable = (st == "running" and stage == "A2") or (st == "paused" and stage == "gate1")
-    if not editable:
-        raise HTTPException(
-            status_code=409,
-            detail=f"会话状态为 {st}@{stage}：IR1 修订窗口为「A2 重算中（gate1 前）」与「审阅关①暂停态」")
-    if not req.objectives:
+    # 保留未改项的推断标记，避免将其误当作用户的显式要求。
+    objectives = [{"dimension": o.dimension.strip(), "value": o.value, "explicit": o.explicit}
+                  for o in req.objectives if o.dimension.strip()]
+    if not objectives:
         raise HTTPException(status_code=400, detail="objectives 不能为空（如需清空请驳回重解析）")
-
-    ir1_old = ir_store.get_latest_snapshot(sid, "IR1")
-    if ir1_old is None:
-        raise HTTPException(status_code=404, detail="IR1 快照缺失")
-
-    new_ir1 = copy.deepcopy(ir1_old)
-    # 人工修订的目标视为显式给出（用户确认即 explicit——与 A1 的「推断」区分）
-    new_ir1["objectives"] = [
-        {"dimension": o.dimension.strip(), "value": o.value, "explicit": True}
-        for o in req.objectives if o.dimension.strip()
-    ]
-    new_ir1["missing_items"] = [m.strip() for m in req.missing_items if m.strip()]
-    from ir_contract import validate_ir
-
+    missing = [m.strip() for m in req.missing_items if m.strip()]
     try:
-        new_ir1 = validate_ir("IR1", new_ir1)
-    except Exception as exc:
+        result = ir_store.commit_ir1_revision(
+            sid, req.expected_ir1_version, req.expected_ir2_version, objectives, missing)
+    except ir_store.RevisionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IrContractError as exc:
         raise HTTPException(status_code=400, detail=f"修订后 IR1 未过契约校验: {exc}") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"设计会话不存在: {sid}")
 
-    version = ir_store.save_snapshot(sid, "IR1", new_ir1, created_by="user")
-    invalidated = ir_store.mark_invalidated(sid, ["IR2", "IR3", "IR4", "IR5"])
+    version, invalidated = result
     try:
         a2_task.delay(sid)
     except Exception as exc:
+        logger.exception("IR1 修订后 A2 派发未确认 session=%s version=%s", sid, version)
+        try:
+            failed = ir_store.fail_ir1_dispatch(sid, version)
+        except Exception:
+            logger.exception("A2 派发失败后未能确认状态 session=%s version=%s", sid, version)
+            failed = False
+        action = "请刷新并重试失败阶段。" if failed else "请刷新核对当前阶段。"
         raise HTTPException(
             status_code=503,
-            detail=f"IR1 v{version} 已追加、下游已失效，但 A2 重派失败（{exc}）；请稍后重试") from exc
+            detail=f"IR1 v{version} 已保存，A2 派发未确认。{action}请勿重复提交需求。") from exc
     return {"ir1_version": version, "invalidated": invalidated,
-            "objectives": len(new_ir1["objectives"]), "a2_redispatched": True}
+            "objectives": len(objectives), "a2_redispatched": True}

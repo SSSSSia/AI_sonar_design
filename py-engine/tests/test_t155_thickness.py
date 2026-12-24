@@ -76,7 +76,12 @@ class TestThicknessChecker:
     def test_thickness_pass_is_info(self):
         objs = [_object("tube", "verified", [_entry("P-T", "thickness", 3.0, "wall_derived")])]
         # extracted=True：提取成功口径，legacy 无 CHK-GEO-NUM-SKIP，overall 才可能是纯 pass
-        ir4 = A4Agent().run(_ir2(_param("P-T", 3)), _ir3(objs, extracted=True))
+        case = _param("P-T", 3)
+        pending = A4Agent().run(_ir2(case), _ir3(objs, extracted=True))
+        assert pending["overall"] == "incomplete"
+        assert any(i["constraint_id"] == "CHK-PARAM-PENDING" for i in pending["issues"])
+        confirmed = dict(case, source_type="estimated", source_ref="E1/manual", derivation="设计人员确认")
+        ir4 = A4Agent().run(_ir2(confirmed), _ir3(objs, extracted=True))
         sem = _sem_issues(ir4)
         assert sem[0]["constraint_id"] == "CHK-SEM-THICKNESS"
         assert sem[0]["severity"] == "info"

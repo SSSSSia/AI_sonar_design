@@ -8,7 +8,7 @@ import { errText } from '../api/client'
  * 出处三件套（库 / 文档 / 位置）齐显，供设计人员核查方案依据（A-02 溯源闭环）。
  */
 export function KbRefDrawer({ ref: kbRef, onClose }: {
-  ref: { docId: string; location: string; paramName?: string } | null
+  ref: { docId: string; location: string; paramName?: string; snippet?: string } | null
   onClose: () => void
 }) {
   const q = useQuery({
@@ -24,16 +24,20 @@ export function KbRefDrawer({ ref: kbRef, onClose }: {
       open={!!kbRef}
       onClose={onClose}
       width={520}
-      destroyOnClose
+      destroyOnHidden
     >
       {q.isLoading && <Skeleton active paragraph={{ rows: 5 }} />}
       {q.isError && (
         <Alert
           type="warning" showIcon
-          message={q.error instanceof Error && q.error.message.includes('404') ? '出处文档已删除' : '原文获取失败'}
-          description={`${errText(q.error)}。该出处可能已随文档删除退出知识库（A-16 如实提示）。`}
+          message={q.error instanceof Error && q.error.message.includes('404') ? '未找到对应的知识原文' : '原文获取失败'}
+          description={errText(q.error)}
         />
       )}
+      {q.isError && kbRef?.snippet && <div style={{marginTop:16}}>
+        <Typography.Text type="secondary">会话保存的历史摘录 · 当前原文尚未核实</Typography.Text>
+        <p style={{whiteSpace:'pre-wrap'}}>{kbRef.snippet}</p>
+      </div>}
       {q.data && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <Descriptions

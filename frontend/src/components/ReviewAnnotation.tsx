@@ -1,4 +1,4 @@
-import { annotationsText, reviewMeta, irTypeLabel, gateLabel } from '../lib/stageLabel'
+import { annotationsText, reviewMeta, stageLabel, IR_TYPE_CN } from '../lib/stageLabel'
 import type { ReviewRecord } from '../api/workflow'
 
 /** 知识关回写结果元信息 → 人话（后端历史值：'written' / 'skipped（…）' / 'failed: …' / 摘要串 / 旧版逐项计数对象）。 */
@@ -8,7 +8,7 @@ function writebackText(v: unknown): string {
     const parts: string[] = []
     if (w.written?.written != null) parts.push(`新增 ${w.written.written}`)
     if (w.written?.deprecated != null) parts.push(`废弃 ${w.written.deprecated}`)
-    if (w.ir_version != null) parts.push(`IR5 v${w.ir_version}`)
+    if (w.ir_version != null) parts.push(`知识记录 v${w.ir_version}`)
     return `已写入图谱${parts.length ? `（${parts.join(' · ')}）` : ''}`
   }
   const s = String(v)
@@ -22,16 +22,19 @@ function writebackText(v: unknown): string {
 export function ReviewAnnotation({ record }: { record: ReviewRecord }) {
   const meta = reviewMeta(record.annotations)
   const bits: string[] = []
-  if (typeof meta.reviewed_ir === 'string' && meta.reviewed_ir) bits.push(`审阅对象 ${irTypeLabel(meta.reviewed_ir)}`)
-  if (typeof meta.rework_stage === 'string' && meta.rework_stage) bits.push(`回退 ${meta.rework_stage}`)
-  if (Array.isArray(meta.invalidated) && meta.invalidated.length > 0) bits.push(`失效 ${meta.invalidated.length} 份下游快照`)
+  if (typeof meta.reviewed_ir === 'string') {
+    const m = meta.reviewed_ir.match(/^(IR[0-5])(?:\s+v?(\d+))?$/i)
+    if (m) bits.push(IR_TYPE_CN[m[1].toUpperCase()] + (m[2] ? ' v' + m[2] : ''))
+  }
+  if (typeof meta.rework_stage === 'string' && meta.rework_stage) bits.push(`回退 ${stageLabel(meta.rework_stage).replace(/^A\d+\s*/, '')}`)
+  if (Array.isArray(meta.invalidated) && meta.invalidated.length > 0) bits.push(`失效 ${meta.invalidated.length} 份后续成果`)
   if (meta.writeback !== undefined && meta.writeback !== '') bits.push(writebackText(meta.writeback))
   return (
     <div style={{ fontSize: 12 }}>
       <div>{annotationsText(record.annotations) || '—'}</div>
       {bits.length > 0 && (
         <div style={{ color: 'var(--text-3)', fontSize: 11, marginTop: 2 }}>
-          {gateLabel(record.gate)} · {bits.join('，')}
+          {bits.join('，')}
         </div>
       )}
     </div>

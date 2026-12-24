@@ -1,5 +1,5 @@
 import { Suspense, lazy } from 'react'
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { Result, Spin } from 'antd'
 import AppLayout from './components/AppLayout'
 import { useAuthStore } from './stores/authStore'
@@ -19,7 +19,7 @@ function Forbidden() {
     <Result
       status="403"
       title="无权限访问"
-      subTitle="该页面仅管理员可见。如需系统管理权限，请联系管理员调整角色。"
+      subTitle="当前角色无法使用该功能，请联系管理员调整角色。"
     />
   )
 }
@@ -35,6 +35,7 @@ function PageFallback() {
 
 /** 阶段 4 路由。 */
 export default function App() {
+  const location = useLocation()
   const token = useAuthStore((s) => s.token)
   const roles = useAuthStore((s) => s.roles)
   const isAdmin = roles.includes('admin')
@@ -42,11 +43,12 @@ export default function App() {
     <Suspense fallback={<PageFallback />}>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
-        <Route element={token ? <AppLayout /> : <Navigate to="/login" replace />}>
+        <Route element={token ? <AppLayout /> : <Navigate to="/login" state={{ returnTo: location.pathname + location.search }} replace />}>
           <Route path="/" element={<DashboardPage />} />
           <Route path="/projects" element={<ProjectsPage />} />
-          <Route path="/sessions/new" element={<NewSessionPage />} />
-          <Route path="/sessions/:id" element={<SessionPage />} />
+          <Route path="/sessions" element={<DashboardPage listOnly />} />
+          <Route path="/sessions/new" element={isAdmin || roles.includes('designer') ? <NewSessionPage /> : <Forbidden />} />
+          <Route path="/sessions/:id/:section?" element={<SessionPage />} />
           <Route path="/kb" element={<KnowledgePage />} />
           <Route path="/admin" element={isAdmin ? <AdminPage /> : <Forbidden />} />
         </Route>

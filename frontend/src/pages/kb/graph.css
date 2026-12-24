@@ -1,0 +1,74 @@
+.kg-panel {
+  --kg-height: clamp(430px, calc(100dvh - 176px), 900px);
+  overflow:hidden;
+}
+.kg-panel.kg-full {
+  position:fixed;
+  inset:0;
+  z-index:900;
+  background:white;
+  border-radius:0;
+  overflow:auto;
+  --kg-height: calc(100dvh - 61px);
+}
+.kg-bar, .kg-scope, .kg-row, .kg-key { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.kg-bar { padding:13px 16px; border-bottom:1px solid var(--border); }
+.kg-bar .kg-search { flex:1 1 204px; max-width:340px; }
+.kg-body { display:grid; grid-template-columns:minmax(0,1fr) clamp(278px,24vw,354px); }
+.kg-main { min-width:0; display:flex; flex-direction:column; height:var(--kg-height); }
+.kg-scope { min-height:43px; padding:9px 16px; color:#51677b; font-size:12px; background:#f7fafc; }
+.kg-scope b { font-size:14px; color:#112f49; max-width:48%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.kg-scope span:nth-child(3) { margin-left:auto; }
+.kg-canvas {
+  flex:1; position:relative; min-height:0; background-color:#f7fafc;
+  background-image:radial-gradient(#cfdde5 .8px,transparent .8px); background-size:19px 19px;
+}
+.kg-canvas svg[aria-label] { position:absolute; display:block; width:100%; height:100%; cursor:grab; user-select:none; touch-action:none; }
+.kg-canvas svg:active,.kg-dot:active { cursor:grabbing; }
+.kg-controls { position:absolute; top:6px; left:14px; box-shadow:0 2px 6px #0c38500b; }
+.kg-controls button { font-size:12px; color:var(--text-2); }
+.kg-hint { position:absolute; bottom:10px; left:14px; font-size:12px; pointer-events:none; color:#5b6f80; background:#f7fafcdd; }
+.kg-dot { cursor:pointer; }
+.kg-canvas .kg-dot:focus { outline:none; }
+.kg-halo { opacity:0; fill-opacity:0.15; stroke-width:1.5; }
+.kg-dot:hover .kg-halo, .kg-dot:focus-visible .kg-halo, .kg-dot[aria-pressed=true] .kg-halo {opacity:1;}
+.kg-symbol,.kg-label { text-anchor:middle; dominant-baseline:middle; pointer-events:none; }
+.kg-symbol {fill:white; font-family:Georgia,serif; font-weight:600;}
+.kg-label { paint-order:stroke; stroke:#f7fafc; stroke-width:5px; stroke-linejoin:round; }
+.kg-verb {font-size:12px;}
+/* 全图缩小时保留全部节点和边，按缩放级别逐步显示文字。 */
+.kg-compact .kg-verb, .kg-compact .kg-name, .kg-compact .kg-symbol {display:none;}
+.kg-compact .kg-dot:is(:hover,:focus-visible,[aria-pressed=true]) .kg-name {
+  display:block; font-size:var(--kg-caption); stroke-width:0.3em; transform:translateY(0.4em);
+}
+.kg-compact .kg-edges path {vector-effect:non-scaling-stroke; stroke-width:0.8px;}
+.kg-compact .kg-dot[aria-pressed=true] .kg-halo {stroke-width:4px;}
+.kg-name { font-size:13px; font-weight:500; fill:#1e3d57; }
+.kg-dot[aria-pressed=true] .kg-name {font-weight:700;fill:#075567;}
+.kg-key {padding:11px 15px; border-top:1px solid var(--border); color:var(--text-2); font-size:12px;gap:8px 15px;}
+.kg-key i {width:9px;height:9px;display:inline-block;margin-right:5px;border-radius:50%;}
+.kg-details {padding:18px;border-left:1px solid var(--border);max-height:var(--kg-height);overflow:auto;overflow-wrap:anywhere;}
+.kg-details .kg-row .ant-btn {margin-left:auto;}
+.kg-details h3 {margin:15px 0 6px;color:#142e47;font-size:21px;line-height:1.3;}
+.kg-details .ant-typography {font-size:13px;line-height:1.7;color:var(--text-2);}
+.kg-details h4 {margin:17px 0 7px;font-size:14px;}
+.kg-details h4 span {font-size:12px;color:#526a7a;margin-left:6px;}
+.kg-attrs {margin-top:16px;padding:11px 0;font-size:12px;border-block:1px solid var(--border);color:var(--text-2);}
+.kg-attrs summary {cursor:pointer;}
+.kg-link {padding:0;text-align:left;background:none;border:0;cursor:pointer;color:var(--accent);font:inherit;}
+.kg-link:hover {text-decoration:underline;}
+.kg-edge {display:grid;grid-template-columns:minmax(84px,30%) 1fr;gap:8px;align-items:baseline;width:100%;padding:9px 0;border-bottom:1px solid var(--hairline);}
+.kg-edge span {font-size:12px;color:var(--text-2);}
+.kg-edge b {font-weight:500;font-size:13px;}
+.kg-edge small {font-size:11px; color:#627990; margin-left:4px;}
+.kg-table {overflow:auto;}
+.kg-table .is-current td {background:#eaf5f7;}
+@media (max-width: 991px) {
+  .kg-body {grid-template-columns:minmax(0,1fr);}
+  .kg-main {height:clamp(380px,54dvh,600px);}
+  .kg-details {border-left:none;border-top:1px solid var(--border);max-height:none;}
+  .kg-bar .kg-search {max-width:none;flex-basis:100%;}
+  .kg-scope {gap:5px;}
+  .kg-panel.kg-full .kg-main {height:64dvh;}
+  .kg-hint {font-size:11px;}
+}

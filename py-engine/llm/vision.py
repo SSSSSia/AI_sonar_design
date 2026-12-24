@@ -30,6 +30,10 @@ def describe_images(png_bytes_list: list[bytes], prompt: str,
     if not png_bytes_list:
         return None
     try:
+        from llm import route
+        if route.pinned():
+            logger.info("8B 文本模式跳过视觉请求")
+            return None
         from llm.adapter import active_provider
 
         provider = active_provider()

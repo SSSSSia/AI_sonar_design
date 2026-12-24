@@ -66,6 +66,7 @@ def _patch_chain(monkeypatch, sandbox_results: list[dict], calls: dict) -> None:
         return _sb(ok, "" if ok else "gp_VectorWithNullMagnitude")
 
     monkeypatch.setattr("cad_engine.sandbox.run_in_subprocess", fake_sandbox)
+    monkeypatch.setattr("agents.a3_cad.agent.inspect_step", lambda *a, **kw: {"ok": True})
     monkeypatch.setattr("agents.a3_cad.agent._upload_artifacts",
                         lambda sid, step, script: (dict(STEP_REF), dict(SCRIPT_REF)))
     monkeypatch.setattr("storage.cache.codegen_cache_key", lambda *a, **k: "k")
@@ -116,14 +117,15 @@ class TestA3RecipeBranch:
         assert calls["set"] == []
         assert calls["chat"] == 0
 
-    def test_recipe_fix_rescue_not_cached(self, monkeypatch):
-        """配方产物沙箱失败经修复救回 → 不缓存（t164 教训语义照旧，不区分来源）。"""
+    def test_recipe_failure_never_uses_llm_or_cache(self, monkeypatch):
+        """确定性配方失败即停，不能擅自用模型重写人工选定的配方。"""
         calls = {"set": [], "chat": 0, "sandbox_seq": []}
         _patch_chain(monkeypatch, [_sb(False), _sb(True)], calls)
         agent = _make_agent(calls)
-        agent._fix = lambda code, err, domain=None: "FIXED"  # type: ignore[method-assign]
-        ir3 = agent.run("s", {"parameters": IR2_PARAMS, "design_document": "侧扫拖鱼"})
-        assert ir3["cadquery_script"] == "FIXED"
+        with pytest.raises(RuntimeError, match="gp_VectorWithNullMagnitude"):
+            agent.run("s", {"parameters": IR2_PARAMS, "design_document": "侧扫拖鱼"})
+        assert calls["chat"] == 0
+        assert calls["sandbox_seq"] == [False]
         assert calls["set"] == []
 
     def test_script_kind_goes_llm(self, monkeypatch):

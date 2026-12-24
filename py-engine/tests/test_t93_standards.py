@@ -184,3 +184,19 @@ class TestWithLiveStandards:
         issue = next(i for i in ir4["issues"] if i["constraint_id"] == "CHK-STD-VIOLATION")
         assert "DEMO-STD-005" in issue["message"]
         assert issue["suggestion"] == "back_to_A2"
+
+
+def test_seeded_standard_checks_physical_quantity(monkeypatch):
+    specs = [
+        StandardSpec("DEMO-STD-003", "声呐罩最大外径【演示】", "外径", "outer_diameter <= 325"),
+        StandardSpec("DEMO-STD-006", "拖曳长度上限【演示】", "拖曳", "tow_length <= 300"),
+    ]
+    monkeypatch.setattr(standards, "_all_standards", lambda: specs)
+    for name in ("拖曳环外径", "拖曳环嵌入段长", "拖曳速度范围", "拖曳姿态俯仰角波动限值"):
+        assert standards.check_param(_param("A", name, 20))["status"] == "pending"
+    for name, sym in [("主体耐压段外径", "outer_diameter"), ("拖曳长度", "tow_length")]:
+        assert standards.check_param(_param("A", name, 20))["status"] == "uncovered"
+        assert standards.check_param(_param("B", name, 500, derivation=sym+"=500"))["status"] == "violation"
+    # 人工管理的条目不受演示对象限制
+    user_spec = StandardSpec("CUSTOM", "本单位拖曳检查", "拖曳", "value <= 15")
+    assert standards._applies(user_spec, "拖曳环宽度")

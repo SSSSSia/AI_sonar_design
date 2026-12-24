@@ -49,6 +49,9 @@ export interface KbDocument {
   ocr_pending?: number
   error?: string
   uploaded_at?: string
+  pending?: number
+  extractions?: number
+  build_detail?: Record<string, string | Record<string, number>>
   bases?: { base_id: string; base_name: string }[]
 }
 
@@ -80,7 +83,7 @@ export function startExtract(docId: string, entityTypes?: string[]) {
 }
 
 export function getTask(taskId: string) {
-  return get<{ task_id: string; state: string; result?: unknown; error?: string }>(`/kb/extract/${taskId}`)
+  return get<{ task_id: string; state: string; result?: { doc_id: string; extractions: number }; error?: string }>(`/kb/extract/${taskId}`)
 }
 
 export function listExtractions(docId: string, status?: 'pending' | 'confirmed' | 'rejected') {
@@ -95,8 +98,13 @@ export function startBuild(docIds?: string[]) {
   return post<{ task_id: string; state: string }>(`/kb/build`, { doc_ids: docIds })
 }
 
+export interface BuildSummary {
+  total: number
+  indexed: number
+  documents: { doc_id: string; error?: string; status?: string; detail?: KbDocument['build_detail'] }[]
+}
 export function getBuildTask(taskId: string) {
-  return get<{ task_id: string; state: string; result?: unknown; error?: string }>(`/kb/build/${taskId}`)
+  return get<{ task_id: string; state: string; result?: BuildSummary; error?: string }>(`/kb/build/${taskId}`)
 }
 
 // ---- 三库 ----
@@ -155,18 +163,47 @@ export function deleteProvider(name: string) {
 }
 
 // ---- 图谱 ----
+export interface GraphNode {
+  key: string
+  label: string
+  name?: string
+  description?: string
+  source_doc?: string
+  source_session?: string
+  deprecated?: boolean
+  expression?: string
+  params_json?: string
+  context?: string
+  revision?: number
+  edited_at?: string
+  original_name?: string
+}
+
 export interface GraphData {
-  nodes: { key: string; label: string; name?: string; type?: string; deprecated?: boolean; source_doc?: string; source_session?: string }[]
-  edges: { source: string; target: string; relation?: string }[]
+  nodes: GraphNode[]
+  edges: { source: string; target: string; source_label?: string; target_label?: string; rel_type?: string; description?: string }[]
+  center?: GraphNode | null
   truncated?: boolean
 }
 
-export function getGraph(limit = 300) {
-  return get<GraphData>(`/kb/graph`, { limit })
+export function getGraph(limit = 300, q = '') {
+  return get<GraphData>('/kb/graph', { limit, q: q || undefined })
 }
 
-export function getNeighborhood(key: string, depth = 2, limit = 100) {
-  return get<GraphData>(`/kb/graph/neighborhood`, { key, depth, limit })
+export function getNeighborhood(key: string, depth = 2, limit = 100, label?: string) {
+  return get<GraphData>('/kb/graph/neighborhood', { key, depth, limit, label })
+}
+
+export function editGraphNode(key: string, body: Pick<GraphNode, 'label'|'name'|'description'|'revision'>) {
+  return http.patch<{ node: GraphNode; embedded: boolean; invalidated: boolean }>(
+    '/kb/graph/nodes/' + encodeURIComponent(key), body, { timeout: 120_000 },
+  ).then(r => r.data)
+}
+
+export function getSourceDocument(id: string) {
+  return get<{ document: KbDocument & { parsed_units?: { location: string; text: string }[] } }>(
+    '/kb/documents/' + encodeURIComponent(id),
+  )
 }
 
 // ---- 引用解析（PHASE-006 T6.6 命中原文预览） ----
@@ -203,6 +240,8 @@ export function getKbStatus() {
 // ---- U3.10 知识检索（包装三级降级检索；分数仅向量级真实存在） ----
 
 export interface KbSearchHit {
+  key?: string
+  label?: string
   doc_id: string
   doc_name: string
   location: string
@@ -224,7 +263,7 @@ export interface KbSearchResult {
 }
 
 export function searchKb(body: { query: string; kb_ids?: string[] | null }) {
-  return post<KbSearchResult>('/kb/search', body)
+  return http.post<KbSearchResult>('/kb/search', body, { timeout: 120_000 }).then(r => r.data)
 }
 
 // ---- 批量录入（T11.4 军标规模化：batch upsert + xlsx/csv 导入，admin） ----

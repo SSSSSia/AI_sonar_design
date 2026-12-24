@@ -19,7 +19,18 @@ export const SOURCE_CN: Record<string, string> = {
   retrieved: '知识库检索（A1 检索命中的库内知识）',
 }
 
-export function SourceBadge({ type }: { type: SourceType }) {
+const SOURCE_DETAIL: Record<string, string> = {
+  'IR1.objectives': '需求输入', 'IR1.inferred': '需求推断', 'E1/manual': '人工修订', 'E1/geometry': '几何实测',
+}
+
+export function sourceDetail(type: unknown, ref: unknown) {
+  return type === 'estimated' && typeof ref === 'string' && Object.prototype.hasOwnProperty.call(SOURCE_DETAIL, ref)
+    ? SOURCE_DETAIL[ref] : undefined
+}
+
+export function SourceBadge({ type, sourceRef }: { type: SourceType; sourceRef?: string | null }) {
+  const detail = sourceDetail(type, sourceRef)
+  if (detail) return <Tag color={detail === '需求推断' ? 'orange' : 'blue'}>{detail}</Tag>
   const meta = SOURCE_META[type] ?? { label: type, color: 'default' }
   return <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>
 }

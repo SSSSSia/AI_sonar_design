@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { App, Button, Checkbox, Dropdown, Pagination, Tooltip } from 'antd'
 import { MoreOutlined, PlusOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
@@ -147,7 +147,7 @@ function ProjectCard({ p, canManage, isAdmin, onView, onNewSession, onEdit, onMe
         </div>
       )}
       {empty && (
-        <span style={{ fontSize: 12, color: 'var(--text-3)' }}>暂无会话——从本卡片「新建会话」开始</span>
+        <span style={{ fontSize: 12, color: 'var(--text-3)' }}>{canManage ? '暂无会话，可新建会话' : '暂无会话'}</span>
       )}
 
       <DoneProgress total={total} done={stats.completed ?? 0} />
@@ -160,7 +160,7 @@ function ProjectCard({ p, canManage, isAdmin, onView, onNewSession, onEdit, onMe
         </span>
         <span style={{ flex: 1 }} />
         <a onClick={onView} style={{ marginRight: 12 }}>查看会话</a>
-        <a onClick={onNewSession} style={{ marginRight: 4 }}>新建会话</a>
+        {canManage && <a onClick={onNewSession} style={{ marginRight: 4 }}>新建会话</a>}
         {canManage && (
           <Dropdown
             trigger={['click']}
@@ -193,7 +193,10 @@ export default function ProjectsPage() {
   const [editing, setEditing] = useState<Project | null>(null)
   const [memberProject, setMemberProject] = useState<Project | null>(null)
 
-  const [page, setPage] = useState(1)
+  const [params, setParams] = useSearchParams()
+  const pg = Number(params.get('page'))
+  const page = Number.isSafeInteger(pg) && pg > 0 ? pg : 1
+  const from = page > 1 ? '/projects?page=' + page : '/projects'
   const PAGE_SIZE = 100
   const q = useQuery({
     queryKey: ['projects', page],
@@ -341,7 +344,7 @@ export default function ProjectsPage() {
           <QueryEmpty
             query={q}
             subject="项目列表"
-            emptyText="还没有项目——点击右上角「新建项目」开始"
+            emptyText={canManage ? '还没有项目，点击右上角「新建项目」开始' : '暂无可查看的项目'}
           />
         </div>
       ) : (
@@ -355,8 +358,8 @@ export default function ProjectsPage() {
               selectable={batchMode}
               selected={picked.has(r.id)}
               onToggleSelect={() => togglePick(r)}
-              onView={() => navigate(`/?project=${r.id}`)}
-              onNewSession={() => navigate(`/sessions/new?project=${r.id}`)}
+              onView={() => navigate(`/sessions?project=${r.id}`)}
+              onNewSession={() => navigate(`/sessions/new?project=${r.id}`, { state: { from } })}
               onEdit={() => setEditing(r)}
               onMembers={() => setMemberProject(r)}
               onDelete={() => confirmDelete(r)}
@@ -387,7 +390,7 @@ export default function ProjectsPage() {
             pageSize={PAGE_SIZE}
             total={totalProjects}
             showSizeChanger={false}
-            onChange={(pg) => { setPage(pg); window.scrollTo({ top: 0 }) }}
+            onChange={(pg) => setParams(pg === 1 ? {} : { page: String(pg) })}
           />
         </div>
       )}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Alert, App, Badge, Button, Card, Modal, Popconfirm, Select, Space, Table, Tag, Upload,
@@ -8,10 +8,12 @@ import { UploadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import {
   deleteDocument, getBuildTask, listBases, listDocuments, startBuild, startExtract,
-  removeBaseDocs,
+  removeBaseDocs, addBaseDocs, chunkDocument, getTask,
   type KbBase, type KbDocument,
 } from '../../api/kb'
 import { errText } from '../../api/client'
+import { useAuthStore } from '../../stores/authStore'
+import { SourceDocument } from './SourceDocument'
 import { QueryEmpty } from '../../components/QueryEmpty'
 
 const STATUS_META: Record<string, { color: string; text: string }> = {
@@ -47,51 +49,155 @@ export function BaseTags({ doc, bases }: { doc: KbDocument; bases?: KbBase[] }) 
   )
 }
 
+type DocumentAction = {
+  title: string
+  okText: string
+  files: string[]
+  description: string
+  warning?: string
+  destructive?: boolean
+  documents?: KbDocument[]
+  execute: () => Promise<void>
+}
+
 /** 管理页文档表（PHASE-006）：baseId 传库 id=库内视图（可移出）；'pool'=文档池全量；undefined=旧全局视图。 */
 export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean }) {
   const { message, modal } = App.useApp()
   const queryClient = useQueryClient()
+  const admin = useAuthStore(s => s.roles.includes('admin'))
+  const [unassigned, setUnassigned] = useState(false)
+  const [showDoc, setShowDoc] = useState('')
+  const [assign, setAssign] = useState<KbDocument | null>(null)
+  const [target,setTarget] = useState<string>()
+  const [extractId, setExtractId] = useState('')
+  const [busy,setBusy] = useState(false)
+  const submitting = useRef(false)
+  const [confirmation, setConfirmation] = useState<DocumentAction | null>(null)
   const [buildTaskId, setBuildTaskId] = useState<string | null>(null)
 
   const docsQuery = useQuery({
-    queryKey: ['kb-docs', baseId ?? (pool ? 'pool' : 'all')],
-    queryFn: () => listDocuments(baseId ? { baseId } : pool ? { unassigned: true } : undefined),
+    queryKey: ['kb-docs', baseId ?? (unassigned ? 'unassigned' : 'all')],
+    queryFn: () => listDocuments(baseId ? { baseId } : unassigned ? { unassigned: true } : undefined),
     refetchInterval: 10_000,
   })
   const docs: KbDocument[] = docsQuery.data?.documents ?? []
   const basesQuery = useQuery({ queryKey: ['kb-bases'], queryFn: listBases })
   const bases: KbBase[] = basesQuery.data?.bases ?? []
 
+  function refresh() {
+    for (const key of ['kb-docs','kb-bases','kb-graph','kb-status','kb-ex']) {
+      void queryClient.invalidateQueries({queryKey:[key]})
+    }
+    void queryClient.invalidateQueries({queryKey:['kb-search'],refetchType:'none'})
+  }
   const buildQuery = useQuery({
-    queryKey: ['kb-build', buildTaskId],
-    queryFn: () => getBuildTask(buildTaskId!),
-    enabled: !!buildTaskId,
-    refetchInterval: 3000,
+    queryKey: ['kb-build', buildTaskId], queryFn: () => getBuildTask(buildTaskId!),
+    enabled: !!buildTaskId, refetchInterval: 3000,
+  })
+  const extractQuery = useQuery({
+    queryKey: ['kb-extract-task', extractId], queryFn: () => getTask(extractId),
+    enabled: !!extractId, refetchInterval: 3000,
   })
   useEffect(() => {
-    const st = buildQuery.data?.state
-    if (st === 'SUCCESS') {
-      message.success('索引构建完成')
-      setBuildTaskId(null)
-      void queryClient.invalidateQueries({ queryKey: ['kb-docs'] })
-    } else if (st === 'FAILURE') {
-      message.error('索引构建失败：' + String(buildQuery.data?.error ?? '').slice(0, 160))
-      setBuildTaskId(null)
+    const r = buildQuery.data
+    if (!buildTaskId || !r || !['SUCCESS','FAILURE','REVOKED'].includes(r.state)) return
+    const result = r.result
+    if (!result || r.state !== 'SUCCESS') message.error('构建失败，请检查任务队列和日志')
+    else {
+      const info = '已入索引 ' + result.indexed + ' / ' + result.total + ' 份'
+      const failed = result.documents.find(d => d.status !== 'indexed')
+      if (result.indexed !== result.total || !result.total) message.warning(info + ' · ' + (failed?.error || '请检查各文档处理状态'))
+      else if (result.documents.some(d => Object.values(d.detail || {}).some(v => typeof v === 'string'))) message.warning(info + '，部分层已跳过或失败，请展开明细')
+      else message.success(info)
     }
-  }, [buildQuery.data?.state])
+    setBuildTaskId(null)
+    refresh()
+  }, [buildTaskId,buildQuery.data])
+  useEffect(() => {
+    const r = extractQuery.data
+    if (!extractId || !r || !['SUCCESS','FAILURE','REVOKED'].includes(r.state)) return
+    if (r.state !== 'SUCCESS') message.error('抽取失败，请检查任务记录后重试')
+    else if (r.result?.extractions) message.success('已抽取 ' + r.result.extractions + ' 条，进入「抽取确认」审核后再构建索引')
+    else message.warning('未抽取到可审核条目，仍可构建文本索引')
+    setExtractId('')
+    refresh()
+  }, [extractId,extractQuery.data])
 
-  async function beforeUpload(file: File) {
+  async function run(action:()=>Promise<void>) {
+    if (submitting.current || extractId || buildTaskId) return
+    submitting.current = true
+    setBusy(true)
+    try { await action() }
+    catch(e) { message.error(errText(e)) }
+    finally { submitting.current = false; setBusy(false); refresh() }
+  }
+  async function prepare(id:string) {
+    const r = await chunkDocument(id)
+    if (!r.chunks) throw new Error('未得到可用文本，请检查原件或 OCR')
+    message.success('已完成分块，共 ' + r.chunks + ' 段')
+  }
+  async function uploadOne(file: File) {
+    let parsed = false
     try {
-      const r = await import('../../api/kb').then((m) => m.uploadDocument(file, baseId))
-      const res = r as { status?: string; ocr_pages?: number; ocr_pending?: number; note?: string; error?: string }
-      if (res.status === 'failed') message.error(`解析失败：${res.error ?? ''}`)
-      else message.success(`已解析${res.ocr_pages ? `，OCR 识别 ${res.ocr_pages} 页` : ''}${res.ocr_pending ? `，${res.ocr_pending} 页待补` : ''}`)
-      void queryClient.invalidateQueries({ queryKey: ['kb-docs'] })
-      void queryClient.invalidateQueries({ queryKey: ['kb-bases'] })
+      const r = await import('../../api/kb').then(m => m.uploadDocument(file, baseId))
+      if (r.status !== 'parsed') message.error('解析失败 · ' + (r.error || file.name))
+      else {
+        parsed = true
+        if (r.ocr_pending) message.warning(r.ocr_pending + ' 页尚未识别')
+        await prepare(r.doc_id)
+      }
     } catch (e) {
-      message.error('上传失败：' + errText(e, 120))
+      message.error((parsed ? '文档已保存，分块失败 · ' : '上传失败 · ') + errText(e))
+    }
+  }
+
+  const locked = busy || !!extractId || !!buildTaskId
+  const ready = (r: KbDocument) => !!r.chunks && !['failed','parsed','uploaded','extracting'].includes(r.status)
+  const pending = docs.filter(r => ready(r) && r.status !== 'indexed')
+  const scope = baseId ? bases.find(b => b.id === baseId)?.name || '当前知识库' : '文档池'
+  // 确认期间列表会轮询刷新。保留最初选中的文档，状态变化时要求重新核对。
+  const changed = confirmation?.documents?.some(prev => {
+    const now = docs.find(row => row.doc_id === prev.doc_id)
+    return !now || now.status !== prev.status || now.chunks !== prev.chunks ||
+      now.extractions !== prev.extractions || now.pending !== prev.pending
+  })
+  function beforeUpload(file: File, files: File[]) {
+    // Upload 会对同一批的每个文件调用一次，整个批次只确认一次。
+    if (!locked && !confirmation && file === files[0]) {
+      const batch = [...files]
+      setConfirmation({
+        title: '上传到「' + scope + '」并自动分块？', okText: '上传并分块',
+        files: batch.map(f => f.name),
+        description: '系统将保存原件、解析内容并分块。扫描页可能需要文字识别。抽取和索引需另行启动。',
+        execute: async () => { for (const f of batch) await uploadOne(f) },
+      })
     }
     return false
+  }
+  function build(rows: KbDocument[], batch = false) {
+    if (!rows.length || locked) return
+    const ids = rows.map(r => r.doc_id)
+    const rebuild = !batch && rows[0].status === 'indexed'
+    const awaiting = rows.reduce((sum,r) => sum + (r.pending || 0), 0)
+    setConfirmation({
+      title: batch ? '为当前列表的 ' + ids.length + ' 份文档构建索引？' : rebuild ? '重建这份文档的索引？' : '为这份文档构建索引？',
+      okText: rebuild ? '重建索引' : '构建索引',
+      files: rows.map(r => r.filename), documents: rows,
+      description: (batch ? '包含当前列表各分页中符合条件的未索引文档。' : '') +
+        '文档分块将发送至向量模型，可能产生费用。系统将更新文本索引，仅将审核通过的条目合并到图谱。',
+      warning: awaiting ? '还有 ' + awaiting + ' 条记录待审核。若现在构建，审核通过后需重建索引才能写入图谱。' : undefined,
+      execute: async () => { setBuildTaskId((await startBuild(ids)).task_id) },
+    })
+  }
+  function extract(r: KbDocument) {
+    setConfirmation({
+      title: r.extractions ? '重新抽取实体与关系？' : '抽取实体与关系？',
+      okText: r.extractions ? '重新抽取' : '开始抽取', destructive: !!r.extractions,
+      files: [r.filename], documents: [r],
+      description: '将把 ' + r.chunks + ' 个分块发送至语言模型，可能产生费用。结果先进入「抽取确认」，审核后需构建索引才能写入图谱。',
+      warning: r.extractions ? '原有 ' + r.extractions + ' 条抽取记录及审核状态将被替换，即使新结果为空也会覆盖。已写入图谱的内容保留。' : undefined,
+      execute: async () => { setExtractId((await startExtract(r.doc_id)).task_id) },
+    })
   }
 
   async function remove(doc: KbDocument) {
@@ -102,8 +208,7 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
         title: `已删除 ${doc.filename}`,
         content: `已同步清理：${cleanupPart('原件', c.minio)} · ${cleanupPart('向量索引', c.vectors)} · ${cleanupPart('图谱引用', c.graph)}`,
       })
-      void queryClient.invalidateQueries({ queryKey: ['kb-docs'] })
-      void queryClient.invalidateQueries({ queryKey: ['kb-bases'] })
+      refresh()
     } catch (e) {
       message.error('删除失败：' + errText(e, 120))
     }
@@ -114,8 +219,7 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
     try {
       const r = await removeBaseDocs(baseId, [doc.doc_id])
       message.success(`已移出本库（${r.removed} 条）；文档与其索引保留，可在「文档池」重新归库`)
-      void queryClient.invalidateQueries({ queryKey: ['kb-docs'] })
-      void queryClient.invalidateQueries({ queryKey: ['kb-bases'] })
+      refresh()
     } catch (e) {
       message.error('移出失败：' + errText(e, 120))
     }
@@ -127,7 +231,8 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
       dataIndex: 'filename',
       render: (v, r) => (
         <div>
-          <div style={{ fontWeight: 500 }}>{v}</div>
+          <Button type="link" style={{padding:0,height:'auto',maxWidth:'100%',whiteSpace:'normal',textAlign:'left'}} onClick={()=>setShowDoc(r.doc_id)}>{v}</Button>
+          {r.pending ? <Tag color="gold">{r.pending} 条待确认</Tag> : null}
           <div style={{ fontSize: 11, color: 'var(--text-3)', fontFamily: 'monospace' }}>{r.doc_id} · {r.format}</div>
           {r.error && <div style={{ fontSize: 11, color: 'var(--err)' }}>{r.error}</div>}
         </div>
@@ -159,81 +264,97 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
           : r.ocr_pages ? <Tag color="blue">识别 {r.ocr_pages} 页</Tag> : <span style={{ color: 'var(--text-3)' }}>—</span>,
     },
     {
-      title: '操作',
-      key: 'act',
-      width: 190,
-      render: (_, r) => (
-        <Space>
-          {r.status !== 'indexed' && (
-            <Button
-              size="small"
-              onClick={async () => {
-                try {
-                  await startExtract(r.doc_id)
-                  message.success('抽取任务已启动，完成后状态自动更新')
-                  void queryClient.invalidateQueries({ queryKey: ['kb-docs'] })
-                } catch (e) { message.error(errText(e, 120)) }
-              }}
-            >抽取</Button>
-          )}
-          {baseId && (
-            <Popconfirm title="移出本库？文档与索引保留，仅退出本库检索范围" onConfirm={() => moveOut(r)}>
-              <Button size="small">移出</Button>
-            </Popconfirm>
-          )}
-          <Popconfirm title="删除将级联清理向量与图谱来源" onConfirm={() => remove(r)}>
-            <Button size="small" danger>删除</Button>
-          </Popconfirm>
-        </Space>
-      ),
+      title: '操作', key:'act', width:admin ? 210 : 76,
+      render: (_,r) => admin ? <Space wrap size={4}>
+        {r.status==='parsed' && <Button size="small" disabled={locked} onClick={()=>setConfirmation({
+          title: '对这份文档进行分块？', okText: '开始分块', files: [r.filename], documents: [r],
+          description: '系统将按已解析的文本生成分块，供后续抽取和索引使用。', execute: () => prepare(r.doc_id),
+        })}>分块</Button>}
+        {ready(r) && <>
+          <Button size="small" disabled={locked} onClick={()=>extract(r)}>{r.extractions?'重抽':'抽取'}</Button>
+          <Button size="small" disabled={locked} onClick={()=>build([r])}>{r.status==='indexed'?'重建':'索引'}</Button>
+        </>}
+        {baseId ? <Popconfirm disabled={locked} title="从本库移出文档？"
+          description={<div style={{maxWidth:300,overflowWrap:'anywhere'}}>「{r.filename}」将保留在文档池中，索引及其他归属不变。</div>} okText="移出本库" cancelText="取消" onConfirm={()=>moveOut(r)}>
+          <Button size="small" disabled={locked}>移出</Button>
+        </Popconfirm> : <Button size="small" disabled={locked} onClick={()=>{setAssign(r);setTarget(undefined)}}>归库</Button>}
+        <Popconfirm disabled={locked} title="从所有知识库永久删除文档？" description={<div style={{maxWidth:300,overflowWrap:'anywhere'}}>将删除「{r.filename}」的原件、分块、抽取记录及索引，无法撤销。</div>} okButtonProps={{danger:true}} okText="永久删除" cancelText="取消" onConfirm={()=>remove(r)}>
+          <Button size="small" disabled={locked} danger>删除</Button>
+        </Popconfirm>
+      </Space> : <Button size="small" onClick={()=>setShowDoc(r.doc_id)}>查看</Button>,
     },
   ]
 
-  const uploadTitle = baseId ? '上传到本库' : '上传（解析保留位置）'
   return (
-    <Card
-      title={pool ? '文档池' : '文档'}
-      extra={
-        <Space>
-          <Upload beforeUpload={beforeUpload} showUploadList={false} multiple>
-            <Button icon={<UploadOutlined />}>{uploadTitle}</Button>
+    <Card size="small" styles={{body:{padding:0}}}>
+      <div style={{ display:'flex', alignItems:'center', flexWrap:'wrap', gap:10, padding:14 }}>
+        {pool && <Select style={{width:135}} value={unassigned?'new':'all'} onChange={v=>setUnassigned(v==='new')}
+          options={[{label:'全部文档',value:'all'},{label:'未归库',value:'new'}]} />}
+        <span>{docs.length} 份文档</span>
+        <span style={{flex:1}}/>
+        {admin && <>
+          <Upload beforeUpload={beforeUpload} disabled={locked} showUploadList={false} multiple>
+            <Button disabled={locked} icon={<UploadOutlined />}>{baseId ? '上传到本库' : '上传文档'}</Button>
           </Upload>
-          <Button
-            type="primary"
-            loading={!!buildTaskId}
-            onClick={async () => {
-              try {
-                const t = await startBuild()
-                setBuildTaskId(t.task_id)
-                message.info('增量构建已启动（只处理尚未入索引的文档）')
-              } catch (e) { message.error(errText(e, 120)) }
-            }}
-          >构建索引（增量）</Button>
-        </Space>
-      }
-      styles={{ body: { padding: 0 } }}
-    >
-      <Alert
-        type="info" showIcon style={{ margin: '10px 16px' }}
-        message={
-          pool
-            ? '文档池收存全部上传文档（含未归库）。未归库文档可查看、预览，但暂不参与任何会话的知识检索；归入知识库即恢复。'
-            : baseId
-              ? '拖拽或点击「上传到本库」即建档解析并自动归属当前库；删除即级联清理，「移出」仅解除本库归属。'
-              : '拖拽或点击上方「上传」即建档解析（扫描页自动 OCR）；失败或超预算页如实计 ocr_pending，不静默丢弃。删除即级联清理。'
-        }
-      />
-      {docs.length === 0 && !docsQuery.isLoading && !docsQuery.isError ? (
+          <Button type="primary" disabled={locked || !pending.length} loading={!!buildTaskId}
+            onClick={()=>build(pending,true)}>构建当前列表索引 · {pending.length}</Button>
+        </>}
+      </div>
+      {admin && <div style={{ fontSize:12,color:'var(--text-2)',padding:'0 16px 12px' }}>
+        {pool ? '可将文档归入多个知识库。未归库资料不参与指定库检索。' : '上传后自动分块。图谱需要先抽取并人工确认，再构建索引。已入索引的文档可单独重建。'}
+      </div>}
+      {(buildTaskId || extractId) && <Alert showIcon type={buildQuery.isError || extractQuery.isError?'warning':'info'}
+        message={buildQuery.isError || extractQuery.isError ? '任务状态暂时不可用，正在重连' : extractId?'正在抽取实体与关系…':'正在构建索引…'} />}
+      {showDoc && <SourceDocument id={showDoc} onClose={()=>setShowDoc('')} />}
+      {confirmation && <Modal open title={confirmation.title} okText={confirmation.okText} cancelText="取消"
+        maskClosable={false} closable={!busy} keyboard={!busy} confirmLoading={busy}
+        okButtonProps={{danger:confirmation.destructive, disabled:!!changed || !admin}}
+        cancelButtonProps={{disabled:busy}}
+        onCancel={() => { if (!submitting.current) setConfirmation(null) }}
+        onOk={async () => {
+          if (locked || changed || !admin || submitting.current) return
+          await run(confirmation.execute)
+          setConfirmation(null)
+        }}>
+        <div style={{maxHeight:156,overflowY:'auto',overflowWrap:'anywhere',marginBlock:14}}>
+          {confirmation.files.map((name,i) => <div key={i} style={{paddingBlock:3}}>
+            <strong>{confirmation.files.length > 1 && (i+1)+'. '}{name}</strong>
+            {(confirmation.documents?.[i].bases?.length ?? 0) > 1 && <Tag style={{marginLeft:6}}>多库共享</Tag>}
+          </div>)}
+        </div>
+        <p>{confirmation.description}</p>
+        {changed ? <Alert showIcon type="warning" message="文档状态已变化，请取消后重新核对。" /> :
+          confirmation.warning && <Alert showIcon type="warning" message={confirmation.warning} />}
+      </Modal>}
+      {assign && <Modal open title="将文档加入知识库" okText="确认加入" cancelText="取消" confirmLoading={busy} okButtonProps={{disabled:!target}}
+        onCancel={()=>setAssign(null)} onOk={()=>run(async()=>{
+          if (!target) return
+          await addBaseDocs(target,[assign.doc_id])
+          message.success('已加入知识库')
+          setAssign(null)
+        })}>
+        <p>{assign.filename}</p>
+        <Select placeholder="选择目标知识库" style={{width:'100%'}} value={target} onChange={setTarget}
+          options={bases.map(b=>({label:b.name,value:b.id,disabled:assign.bases?.some(t=>t.base_id===b.id)}))}/>
+      </Modal>}
+      {admin && docs.length === 0 && !docsQuery.isLoading && !docsQuery.isError ? (
         <Upload.Dragger
-          beforeUpload={beforeUpload} showUploadList={false} multiple
+          beforeUpload={beforeUpload} disabled={locked} showUploadList={false} multiple
           style={{ margin: '0 16px 14px', padding: '18px 0', background: 'var(--bg-deep)' }}
         >
           <p style={{ marginBottom: 4, color: 'var(--text-2)', fontSize: 13 }}>暂无文档——拖拽文件到此处，或点击选择</p>
-          <p style={{ marginBottom: 0, color: 'var(--text-3)', fontSize: 11.5 }}>上传即建档解析（PDF / TXT / MD），解析失败如实回显</p>
+          <p style={{ marginBottom: 0, color: 'var(--text-3)', fontSize: 11.5 }}>确认上传后自动解析并分块，支持 PDF / TXT / MD</p>
         </Upload.Dragger>
       ) : (
         <Table
-          rowKey="doc_id" size="small" loading={docsQuery.isLoading} dataSource={docs} columns={columns} pagination={false}
+          rowKey="doc_id" size="small" loading={docsQuery.isLoading} dataSource={docs} columns={columns} pagination={{pageSize:12}} scroll={{x:pool ? 960 : 790}}
+          expandable={{ rowExpandable:r=>!!r.build_detail, expandedRowRender:r=><Space wrap>
+            {Object.entries(r.build_detail || {}).map(([k,v])=>
+              <Tag key={k} color={typeof v==='string'?'orange':'green'} style={{whiteSpace:'normal'}}>
+                {({graph:'图谱',vector:'向量',corpus:'语料库'} as Record<string,string>)[k] || k} · {typeof v==='string'?v:
+                  k==='graph' ? (v.entities+' 个实体，'+v.relations+' 条关系') : k==='vector'?v.written+' 段':v.chunks+' 段'}
+              </Tag>)}
+          </Space> }}
           locale={{ emptyText: <QueryEmpty query={docsQuery} subject="文档列表" /> }}
         />
       )}
@@ -245,7 +366,9 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
 export function ExtractionsTab({ baseId }: { baseId?: string }) {
   const { message } = App.useApp()
   const queryClient = useQueryClient()
+  const admin = useAuthStore(s => s.roles.includes('admin'))
   const [docId, setDocId] = useState<string | null>(null)
+  useEffect(() => { setDocId(null) }, [baseId])
   const [status, setStatus] = useState<'pending' | 'confirmed' | 'rejected'>('pending')
   const docsQuery = useQuery({
     queryKey: ['kb-docs', baseId ?? 'all'],
@@ -265,6 +388,7 @@ export function ExtractionsTab({ baseId }: { baseId?: string }) {
       const { decideExtraction } = await import('../../api/kb')
       await decideExtraction(id, decision)
       void queryClient.invalidateQueries({ queryKey: ['kb-ex'] })
+      void queryClient.invalidateQueries({ queryKey: ['kb-docs'] })
     } catch (e) { message.error(String(e).slice(0, 120)) }
   }
 
@@ -273,18 +397,24 @@ export function ExtractionsTab({ baseId }: { baseId?: string }) {
     {
       title: '内容',
       key: 'content',
-      render: (_, r) => <span style={{ fontSize: 12.5 }}>{String(r.label ?? r.text ?? r.summary ?? JSON.stringify(r.payload ?? r)).slice(0, 180)}</span>,
+      render: (_, r) => <span style={{ fontSize: 12.5 }}>{String(r.name || r.label || r.text || '') + '　' + JSON.stringify(r.payload ?? r).slice(0,240)}</span>,
     },
-    { title: '位置', key: 'loc', width: 150, render: (_, r) => <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--text-3)' }}>{String(r.location ?? '—')}</span> },
+    { title: '位置', key: 'loc', width: 150, render: (_, r) => <span style={{ fontFamily: 'monospace', fontSize: 11, color: 'var(--text-3)' }}>{String(r.location ?? (r.chunk_index != null ? '分块 ' + r.chunk_index : '—'))}</span> },
     {
       title: '操作',
       key: 'act',
       width: 150,
       render: (_, r) =>
-        status === 'pending' ? (
+        admin && status === 'pending' ? (
           <Space>
-            <Button size="small" type="primary" onClick={() => decide(String(r.extraction_id ?? r.id), 'confirmed')}>确认</Button>
-            <Button size="small" danger onClick={() => decide(String(r.extraction_id ?? r.id), 'rejected')}>驳回</Button>
+            <Popconfirm title="通过此条抽取记录？" description="构建索引时可将已通过的条目写入图谱。" okText="审核通过" cancelText="取消"
+              onConfirm={() => decide(String(r.extraction_id ?? r.id), 'confirmed')}>
+              <Button size="small" type="primary">确认</Button>
+            </Popconfirm>
+            <Popconfirm title="驳回此条抽取记录？" description="此条记录将不参与后续图谱构建。" okText="确认驳回" okButtonProps={{danger:true}} cancelText="取消"
+              onConfirm={() => decide(String(r.extraction_id ?? r.id), 'rejected')}>
+              <Button size="small" danger>驳回</Button>
+            </Popconfirm>
           </Space>
         ) : <Tag>{status}</Tag>,
     },
@@ -308,7 +438,7 @@ export function ExtractionsTab({ baseId }: { baseId?: string }) {
       }
       styles={{ body: { padding: 0 } }}
     >
-      <Alert type="info" showIcon style={{ margin: '10px 16px' }} message="确认后的抽取才参与图谱构建（与增量构建联动）；为空如实显示。" />
+      <Alert type="info" showIcon style={{ margin: '10px 16px' }} message="请先确认关系的两端实体，再确认关系。完成后返回文档页，点击对应文档的「索引」或「重建」。" />
       {!docId ? <div style={{ padding: 32, textAlign: 'center', color: 'var(--text-3)' }}>先选择文档</div>
         : <Table
             rowKey={(r) => String(r.extraction_id ?? r.id ?? Math.random())} size="small" loading={exQuery.isLoading} dataSource={rows} columns={columns} pagination={{ pageSize: 15 }}

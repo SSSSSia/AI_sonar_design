@@ -80,6 +80,7 @@ public class ReviewService {
         if (!"approved".equals(decision) && !"rejected".equals(decision)) {
             throw new IllegalArgumentException("decision 只允许 approved|rejected: " + decision);
         }
+        if (!"knowledge".equals(gate)) sessionMapper.lockForDecision(sessionId);
         DesignSessionEntity session = getSession(sessionId);
         PipelineStatus status = PipelineStatus.valueOf(session.getPipelineStatus());
 
@@ -105,7 +106,7 @@ public class ReviewService {
                     "会话未在 " + gate + " 暂停（当前 " + status + " / " + session.getCurrentStage() + "）");
         }
         // C-0（T15.6）：gate2 批准先固化批准组合——组合内 IR3（最新有效版）即被审主快照，二者永不分叉；
-        // 其余路径（gate1 批准 / 各关驳回）维持原 latestSnapshot 语义，无组合诉求
+        // 其余路径也只接受仍有效的被审版本。
         String metadataJson = null;
         IrSnapshotEntity snapshot;
         if ("gate2".equals(gate) && "approved".equals(decision)) {
@@ -114,7 +115,7 @@ public class ReviewService {
             snapshot = combo.ir3();
             metadataJson = combo.metadataJson();
         } else {
-            snapshot = latestSnapshot(sessionId, snapshotIrType);
+            snapshot = latestValidSnapshot(sessionId, snapshotIrType);
             if (snapshot == null) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT,
                         gate + " 缺少被审快照 " + snapshotIrType);
@@ -122,10 +123,53 @@ public class ReviewService {
         }
         assertExpectedVersion(snapshotIrType, expectedSnapshotVersion, snapshot.getVersion());
 
+        if ("gate1".equals(gate) && "approved".equals(decision)) {
+            var scheme = snapshotContent(snapshot);
+            var pending = scheme.path("parameter_reviews");
+            for (var item : pending) {
+                if ("conflict".equals(item.path("reason").asText())) {
+                    throw new ResponseStatusException(HttpStatus.CONFLICT,
+                            "方案存在多值冲突，请在修订需求中明确取值，重新计算后再批准。");
+                }
+            }
+            // A whole-plan approval cannot promote a cited candidate to a design input.
+            boolean usable = false;
+            for (var p : scheme.path("parameters")) {
+                if (p.path("value").isNull() || p.path("value").asText("").isBlank()) continue;
+                String kind = p.path("source_type").asText();
+                String ref = p.path("source_ref").asText();
+                if (("estimated".equals(kind) && List.of("IR1", "IR1.objectives", "E1/manual", "E1/geometry").contains(ref))
+                        || "standard".equals(kind)
+                        || ("formula".equals(kind) && !"blocked".equals(p.path("usage_state").asText()))) {
+                    usable = true;
+                    break;
+                }
+            }
+            if (!usable) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "暂无可用于建模的参数，请先确认参考值或补充明确需求并重算。");
+            }
+        }
         String rework = null;
+        String inputId = "";
         List<String> invalidated = List.of();
         if ("rejected".equals(decision)) {
             rework = resolveRework(sessionId, gate, reworkStage);
+            if ("A3".equals(rework) && "deterministic_recipe".equals(
+                    snapshotContent(snapshot).path("reference_used").path("generation_source").asText())) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "参数化配方不能按文字重新采样，请直接修改参数或退回方案后更换建模策略。");
+            }
+            String inputType = switch (rework) {
+                case "A1" -> "IR0";
+                case "A2" -> "IR1";
+                default -> "IR2";
+            };
+            IrSnapshotEntity input = latestValidSnapshot(sessionId, inputType);
+            if (input == null || !inputType.equals(input.getIrType())) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "返工缺少有效输入 " + inputType);
+            }
+            inputId = input.getId();
             invalidated = invalidateDownstream(sessionId, rework);
             effects.put("rework_stage", rework);
             effects.put("invalidated", invalidated);
@@ -135,22 +179,23 @@ public class ReviewService {
         String nextStage = "approved".equals(decision)
                 ? ("gate1".equals(gate) ? "A3" : "A5")
                 : rework;
-        sessionService.resumeFromGate(sessionId, nextStage);
+        sessionService.resumeFromGate(sessionId, gate, nextStage);
 
-        // 投递下一棒 / 重跑任务（事务内最后一步；失败整体回滚）
-        switch (nextStage) {
-            case "A1" -> taskPublisher.publishA1Task(sessionId);
-            case "A2" -> taskPublisher.publishA2Task(sessionId);
-            case "A3" -> taskPublisher.publishA3Task(sessionId);
-            case "A5" -> taskPublisher.publishA5Task(sessionId);
-            default -> throw new IllegalStateException("未知下一棒: " + nextStage);
-        }
-
+        Map<String, Object> audit = new LinkedHashMap<>();
+        audit.put("reviewed_ir", snapshotIrType + " v" + snapshot.getVersion());
+        audit.put("rework_stage", rework == null ? "" : rework);
+        audit.put("invalidated", invalidated);
+        if (rework != null) audit.put("input_snapshot_id", inputId);
         ReviewRecordEntity record = insertRecord(sessionId, gate, snapshot.getId(), decision,
-                annotations, reviewerId, Map.of(
-                        "reviewed_ir", snapshotIrType + " v" + snapshot.getVersion(),
-                        "rework_stage", rework == null ? "" : rework,
-                        "invalidated", invalidated), metadataJson);
+                annotations, reviewerId, audit, metadataJson);
+        // 队列只传裁决标识，不传批注原文。Worker 先锁会话行等候本事务提交，再核对版本。
+        if (rework != null) {
+            taskPublisher.publishRework(sessionId, rework, record.getId());
+        } else if ("A3".equals(nextStage)) {
+            taskPublisher.publishA3Task(sessionId);
+        } else {
+            taskPublisher.publishA5Task(sessionId);
+        }
         effects.put("record_id", record.getId());
         effects.put("resumed_to", nextStage);
         return effects;
@@ -350,6 +395,11 @@ public class ReviewService {
     /** gate2 组合固化结果：ir3 兼作被审主快照（被审对象=组合内版本，二者永不分叉）。 */
     private record Gate2Combo(IrSnapshotEntity ir3, String metadataJson) {}
 
+    private static boolean olderThan(IrSnapshotEntity report, IrSnapshotEntity input) {
+        return report.getCreatedAt() != null && input.getCreatedAt() != null
+                && report.getCreatedAt().isBefore(input.getCreatedAt());
+    }
+
     private Gate2Combo buildGate2Combo(String sessionId, Boolean exceptionGranted,
                                        String exceptionReason, Integer expectedIr4Version) {
         IrSnapshotEntity ir2 = latestValidSnapshot(sessionId, "IR2");
@@ -362,63 +412,43 @@ public class ReviewService {
                     "gate2 批准要求 IR2/IR3 最新有效快照在位（被审主对象），缺少: "
                             + String.join("、", missing));
         }
-        // T14.5 微调定稿失效 IR4/IR5（重验由复审链路触发）→ gate2 时点可能【无有效 IR4】：
-        // 组合如实记录（entry.valid=false / 条目缺省 + ir4_overall=invalidated|missing + unresolved
-        // 显性入档），不阻断批准；fail 例外政策仅对【有效】IR4 的 fail 结论生效。
-        IrSnapshotEntity ir4Valid = latestValidSnapshot(sessionId, "IR4");
-
-        String overall = null;
-        Map<String, Object> exception = null;
-        List<Map<String, String>> unresolved = new ArrayList<>();
-        Map<String, Object> ir4Entry = null;
-        if (ir4Valid != null) {
-            // 并发条件扩展（ADR-014 §5 修订 3）：IR4 版本条件——防批准冻结进过期校验报告
-            assertExpectedVersion("IR4", expectedIr4Version, ir4Valid.getVersion());
-            overall = readJsonField(ir4Valid.getContent(), "overall");
-            boolean fail = "fail".equals(overall);
-            if (Boolean.TRUE.equals(exceptionGranted) && !fail) {
-                throw new IllegalArgumentException(
-                        "仅 IR4 overall=fail 的批准允许携带人工例外（当前 overall=" + overall + "）");
-            }
-            if (fail) {
-                if (!Boolean.TRUE.equals(exceptionGranted)
-                        || exceptionReason == null || exceptionReason.isBlank()) {
-                    throw new ResponseStatusException(HttpStatus.CONFLICT,
-                            "IR4 overall=fail 的批准必须携带显式人工例外（exceptionGranted=true + 非空 "
-                                    + "exceptionReason）——gate2 批准 ≠ 几何全合格，不得静默放行（ADR-014 §5）");
-                }
-                exception = new LinkedHashMap<>();
-                exception.put("granted", true);
-                exception.put("reason", exceptionReason);
-            }
-            unresolved = collectUnresolved(ir4Valid, latestValidSnapshot(sessionId, "IR1"));
-        } else {
+        // A5 与正式文档都要求有效 IR4。历史报告可查，但不能用于批准新版模型。
+        IrSnapshotEntity ir4Valid = latestSnapshot(sessionId, "IR4");
+        if (ir4Valid == null || ir4Valid.getInvalidatedAt() != null
+                || olderThan(ir4Valid, ir2) || olderThan(ir4Valid, ir3)) {
             if (Boolean.TRUE.equals(exceptionGranted)) {
-                throw new IllegalArgumentException(
-                        "IR4 校验报告已失效/缺失，无 fail 结论可例外——不得携带人工例外");
+                throw new IllegalArgumentException("IR4 校验报告已失效或缺失，不能申请人工例外");
             }
-            IrSnapshotEntity ir4Any = latestSnapshot(sessionId, "IR4");
-            if (ir4Any != null) {
-                ir4Entry = comboEntry(ir4Any, OffsetDateTime.now());
-                ir4Entry.put("valid", false);
-                overall = "invalidated";
-                unresolved.add(Map.of("source", "IR4", "ref",
-                        "IR4 v" + ir4Any.getVersion() + " 已失效（T14.5 微调定稿失效语义），重验前不构成合格结论"));
-            } else {
-                overall = "missing";
-                unresolved.add(Map.of("source", "IR4", "ref", "IR4 校验报告缺失（无任何版本）"));
-            }
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "当前模型缺少有效 IR4 校验报告，请重新校验后再批准");
         }
+        Map<String, Object> exception = null;
+        // 并发条件扩展（ADR-014 §5 修订 3）：IR4 版本条件——防批准冻结进过期校验报告
+        assertExpectedVersion("IR4", expectedIr4Version, ir4Valid.getVersion());
+        String overall = readJsonField(ir4Valid.getContent(), "overall");
+        boolean fail = "fail".equals(overall);
+        if (Boolean.TRUE.equals(exceptionGranted) && !fail) {
+            throw new IllegalArgumentException(
+                    "仅 IR4 overall=fail 的批准允许携带人工例外（当前 overall=" + overall + "）");
+        }
+        if (fail) {
+            if (!Boolean.TRUE.equals(exceptionGranted)
+                    || exceptionReason == null || exceptionReason.isBlank()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "IR4 overall=fail 的批准必须携带显式人工例外（exceptionGranted=true + 非空 "
+                                + "exceptionReason）——gate2 批准 ≠ 几何全合格，不得静默放行（ADR-014 §5）");
+            }
+            exception = new LinkedHashMap<>();
+            exception.put("granted", true);
+            exception.put("reason", exceptionReason);
+        }
+        List<Map<String, String>> unresolved = collectUnresolved(ir4Valid, latestValidSnapshot(sessionId, "IR1"));
 
         OffsetDateTime validAt = OffsetDateTime.now();
         Map<String, Object> combo = new LinkedHashMap<>();
         combo.put("IR2", comboEntry(ir2, validAt));
         combo.put("IR3", comboEntry(ir3, validAt));
-        if (ir4Entry != null) {
-            combo.put("IR4", ir4Entry);
-        } else if (ir4Valid != null) {
-            combo.put("IR4", comboEntry(ir4Valid, validAt));
-        }
+        combo.put("IR4", comboEntry(ir4Valid, validAt));
 
         Map<String, Object> policy = new LinkedHashMap<>();
         policy.put("ir4_overall", overall == null ? "unknown" : overall);
@@ -498,7 +528,7 @@ public class ReviewService {
                 .last("LIMIT 1"));
     }
 
-    private static String sha256Hex(String text) {
+    static String sha256Hex(String text) {
         try {
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
             StringBuilder sb = new StringBuilder(64);
@@ -525,6 +555,14 @@ public class ReviewService {
                 .eq(IrSnapshotEntity::getIrType, irType)
                 .orderByDesc(IrSnapshotEntity::getVersion)
                 .last("LIMIT 1"));
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode snapshotContent(IrSnapshotEntity item) {
+        try {
+            return JSON.readTree(item.getContent());
+        } catch (Exception e) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "无法核对当前快照，请刷新。");
+        }
     }
 
     private String readJsonField(String json, String field) {

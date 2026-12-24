@@ -194,9 +194,9 @@ class Neo4jStore:
             return session.run(
                 f"MATCH (e) WHERE ({conditions}) AND e.key IS NOT NULL "
                 "AND coalesce(e.deprecated, false) = false" + scope +
-                " RETURN labels(e)[0] AS label, e.name AS name, "
+                " RETURN e.key AS key, head([t IN labels(e) WHERE t <> 'KnowledgeEntity']) AS label, e.name AS name, "
                 "e.description AS description, e.source_doc AS source_doc, e.kb_id AS kb_id "
-                "ORDER BY e.deprecated SKIP 0 LIMIT $limit",
+                "ORDER BY name, key, label LIMIT $limit",
                 **params,
             ).data()
 
@@ -262,6 +262,25 @@ class Neo4jStore:
         except Exception as exc:
             logger.warning("实体 embedding 写入失败（不阻塞主流程，回填脚本可补）: %s", exc)
             return 0
+
+    def refresh_edited_embedding(self, node: dict[str, Any]) -> bool:
+        """编辑后只回写同一节点的当前版本，避免慢请求覆盖后续修订。"""
+        try:
+            from kb.embeddings import embed_texts
+
+            vectors = embed_texts([_embedding_text(node)])
+            if not vectors:
+                return False
+            with self._get_driver().session() as session:
+                return bool(session.run(
+                    "MATCH (n {key:$key}) WHERE $label IN labels(n) AND n.edit_revision = $revision "
+                    "AND NOT coalesce(n.deprecated,false) "
+                    f"SET n:{KNOWLEDGE_ENTITY_LABEL} SET n.description_embedding=$vec RETURN n.key AS key",
+                    key=node["key"], label=node["label"], revision=node["revision"], vec=vectors[0],
+                ).data())
+        except Exception:
+            logger.warning("节点已保存，向量未刷新，可稍后回填")
+            return False
 
     def backfill_entity_embeddings(self, force: bool = False, batch_size: int = 32) -> dict[str, int]:
         """存量实体 embedding 回填（T17.3）：全量 key 节点挂公共标签 + 非 deprecated 缺失者
@@ -337,30 +356,37 @@ class Neo4jStore:
                 f"CALL db.index.vector.queryNodes('{VECTOR_INDEX_NAME}', $k, $vec) "
                 "YIELD node, score "
                 "WHERE node.key IS NOT NULL AND coalesce(node.deprecated, false) = false" + scope +
-                " RETURN node.key AS key, labels(node)[0] AS label, node.name AS name, "
+                " RETURN node.key AS key, head([t IN labels(node) WHERE t <> 'KnowledgeEntity']) AS label, node.name AS name, "
                 "node.description AS description, node.source_doc AS source_doc, "
-                "node.kb_id AS kb_id, score ORDER BY score LIMIT $limit",
+                "node.kb_id AS kb_id, score ORDER BY score DESC, key, label LIMIT $limit",
                 **params,
             ).data()
         out: list[dict[str, Any]] = []
         for r in rows:
-            block = self._entity_context_block(r["key"], r.get("label"), r.get("name"), r.get("description"))
+            block = self._entity_context_block(r["key"], r.get("label"), r.get("name"), r.get("description"),
+                                               doc_ids=doc_ids, kb_ids=kb_ids)
             out.append({**r, "context_block": block})
         return out
 
-    def _entity_context_block(self, key: str, label: Any, name: Any, description: Any) -> str:
+    def _entity_context_block(self, key: str, label: Any, name: Any, description: Any,
+                              doc_ids: list[str] | None = None, kb_ids: list[str] | None = None) -> str:
         """图上下文块（ADR-016 §3）：命中实体 + 1 跳邻域（复用 neighborhood 变长路径先例，
         deprecated 邻居不呈现）。"""
         base = f"[{label}] {name}" + (f"：{description}" if description else "")
         try:
-            nb = self.neighborhood(key, depth=1, limit=12)
+            nb = self.neighborhood(key, depth=1, limit=12, label=label, doc_ids=doc_ids, kb_ids=kb_ids)
         except Exception as exc:
             logger.warning("邻域扩展失败（仅呈现命中实体）: %s", exc)
             return base
-        nodes = {n.get("key"): n for n in (nb.get("nodes") or [])}
+        nodes = {(n.get("key"), n.get("label")): n for n in (nb.get("nodes") or [])}
+        by_key = {n["key"]: n for n in nodes.values()}
         parts: list[str] = []
         for e in (nb.get("edges") or []):
-            src, dst = nodes.get(e.get("source")), nodes.get(e.get("target"))
+            def endpoint(side):
+                if not e.get(side + "_label"):
+                    return by_key.get(e.get(side))
+                return nodes.get((e.get(side), e.get(side + "_label")))
+            src, dst = endpoint("source"), endpoint("target")
             if not src or not dst or src.get("deprecated") or dst.get("deprecated"):
                 continue
             parts.append(f"[{src.get('label')}] {src.get('name')} —{e.get('rel_type')}→ "
@@ -372,56 +398,101 @@ class Neo4jStore:
     # ------------------------------------------------------------------
     # 图谱可视化数据接口（T3.4，§5.14）：力导向全图采样 + 邻域子图
     # ------------------------------------------------------------------
-    def graph_sample(self, limit: int = 300) -> dict[str, Any]:
-        """全图采样：非 deprecated 实体 + 其间关系（限流）。节点带 source_doc 可反查文档。"""
+    @staticmethod
+    def _node_fields(var: str) -> str:
+        # A document entity and a case may share a key but have different labels.
+        return (
+            f"{var}.key AS key, CASE WHEN labels({var})[0]='KnowledgeEntity' THEN labels({var})[1] ELSE labels({var})[0] END AS label, "
+            f"{var}.name AS name, {var}.description AS description, {var}.source_doc AS source_doc, "
+            f"{var}.source_session AS source_session, {var}.context AS context, "
+            f"{var}.expression AS expression, {var}.params_json AS params_json, "
+            f"coalesce({var}.deprecated,false) AS deprecated, coalesce({var}.edit_revision,0) AS revision, "
+            f"toString({var}.edited_at) AS edited_at, {var}.original_name AS original_name "
+        )
+
+    @staticmethod
+    def _edges(session, nodes, limit, doc_ids=None, kb_ids=None):
+        if not nodes:
+            return []
+        ids = [[n['key'], n['label']] for n in nodes]
+        return session.run(
+            "MATCH (a)-[r]->(b) WHERE a.key IN $keys AND b.key IN $keys "
+            "WITH a,b,r,head([t IN labels(a) WHERE t <> 'KnowledgeEntity']) AS al, "
+            "head([t IN labels(b) WHERE t <> 'KnowledgeEntity']) AS bl "
+            "WHERE [a.key,al] IN $ids AND [b.key,bl] IN $ids "
+            "AND ($all OR (r.source_doc IS NULL AND r.kb_id IS NULL) "
+            "OR r.source_doc IN $docs OR r.kb_id IN $bases) "
+            "RETURN a.key AS source, b.key AS target, al AS source_label, bl AS target_label, "
+            "type(r) AS rel_type, r.description AS description LIMIT $limit",
+            keys=[n['key'] for n in nodes], ids=ids, limit=limit * 3,
+            all=doc_ids is None and kb_ids is None, docs=doc_ids or [], bases=kb_ids or [],
+        ).data()
+
+    def graph_sample(self, limit: int = 300, query: str = "") -> dict[str, Any]:
+        """按实体名或键检索全库；先截断节点，再查真实端点间的边。"""
         with self._get_driver().session() as session:
             nodes = session.run(
                 "MATCH (e) WHERE e.key IS NOT NULL AND coalesce(e.deprecated, false) = false "
-                "RETURN e.key AS key, labels(e)[0] AS label, e.name AS name, "
-                "e.source_doc AS source_doc, e.source_session AS source_session LIMIT $limit",
-                limit=limit,
+                "AND ($term = '' OR toLower(e.name) CONTAINS $term OR e.key = $term) "
+                "RETURN " + self._node_fields("e") +
+                "ORDER BY CASE WHEN key = $term OR toLower(name) = $term THEN 0 ELSE 1 END, name, key, label LIMIT $limit",
+                term=query.strip().lower(), limit=limit + 1,
             ).data()
             if not nodes:
                 return {"nodes": [], "edges": []}
-            keys = [n["key"] for n in nodes]
-            edges = session.run(
-                "MATCH (a)-[r]->(b) WHERE a.key IN $keys AND b.key IN $keys "
-                "RETURN a.key AS source, b.key AS target, type(r) AS rel_type LIMIT $limit",
-                keys=keys, limit=limit * 3,
-            ).data()
-        return {"nodes": nodes, "edges": edges}
+            sampled = nodes[:limit]
+            edges = self._edges(session, sampled, limit)
+        return {"nodes": sampled, "edges": edges, "truncated": len(nodes) > limit}
 
-    def neighborhood(self, key: str, depth: int = 2, limit: int = 100) -> dict[str, Any]:
-        """邻域子图：以 key 为中心 BFS（depth 限 1~3）。返回 {center, nodes, edges}。"""
+    def neighborhood(self, key: str, depth: int = 2, limit: int = 100,
+                     label: str | None = None, doc_ids=None, kb_ids=None) -> dict[str, Any]:
+        """邻域子图和语义检索共用同一查询。语义检索只扩展命中范围内的节点。"""
         depth = max(1, min(3, int(depth)))
+        args = dict(key=key, label=label, docs=doc_ids or [], bases=kb_ids or [],
+                    scoped=doc_ids is not None or kb_ids is not None)
         with self._get_driver().session() as session:
             center = session.run(
-                "MATCH (e {key: $key}) WHERE e.key IS NOT NULL "
-                "RETURN e.key AS key, labels(e)[0] AS label, e.name AS name, "
-                "e.source_doc AS source_doc, e.source_session AS source_session, "
-                "coalesce(e.deprecated, false) AS deprecated",
-                key=key,
+                "MATCH (e {key: $key}) WHERE e.key IS NOT NULL AND ($label IS NULL OR $label IN labels(e)) "
+                "AND (NOT $scoped OR e.source_doc IN $docs OR e.kb_id IN $bases) "
+                "RETURN " + self._node_fields("e"), **args,
             ).data()
             if not center:
                 return {"center": None, "nodes": [], "edges": []}
             rows = session.run(
-                f"MATCH (c {{key: $key}})-[r*1..{depth}]-(n) WHERE n.key IS NOT NULL "
-                "RETURN DISTINCT n.key AS key, labels(n)[0] AS label, n.name AS name, "
-                "n.source_doc AS source_doc, n.source_session AS source_session, "
-                "coalesce(n.deprecated, false) AS deprecated "
-                "LIMIT $limit",
-                key=key, limit=limit,
+                f"MATCH path=(c {{key: $key}})-[r*1..{depth}]-(n) WHERE n.key IS NOT NULL AND c <> n "
+                "AND ($label IS NULL OR $label IN labels(c)) "
+                "AND (NOT $scoped OR all(v IN nodes(path) WHERE coalesce(v.deprecated,false) = false "
+                "AND (v.source_doc IN $docs OR v.kb_id IN $bases))) "
+                "RETURN DISTINCT " + self._node_fields("n") + "LIMIT $limit",
+                limit=limit + 1, **args,
             ).data()
-            nodes = center + rows
-            keys = [n["key"] for n in nodes]
-            edges = session.run(
-                "MATCH (a)-[r]->(b) WHERE a.key IN $keys AND b.key IN $keys "
-                "RETURN a.key AS source, b.key AS target, type(r) AS rel_type LIMIT $limit",
-                keys=keys, limit=limit * 3,
-            ).data()
-        return {"center": center[0], "nodes": nodes, "edges": edges}
+            distinct = {(n["key"], n["label"]): n for n in center + rows}
+            nodes = list(distinct.values())[:limit]
+            edges = self._edges(session, nodes, limit, doc_ids, kb_ids)
+        return {"center": center[0], "nodes": nodes, "edges": edges, "truncated": len(distinct) > limit}
 
-    # ------------------------------------------------------------------
+    def edit_entity(self, *, key: str, label: str, revision: int, name: str,
+                    description: str, actor: str) -> dict[str, Any] | None:
+        """只改可编辑字段。保留图键、原始名、来源及变更前值，失效旧向量。"""
+        if label not in ALLOWED_LABELS:
+            raise ValueError("节点类型不允许编辑")
+        with self._get_driver().session() as session:
+            rows = session.run(
+                "MATCH (n {key:$key}) WHERE $label IN labels(n) AND NOT coalesce(n.deprecated,false) "
+                "WITH collect(n) AS candidates WHERE size(candidates) = 1 "
+                "WITH head(candidates) AS n "
+                # Acquire a write lock before optimistic revision check.
+                "SET n._edit_lock = true REMOVE n._edit_lock "
+                "WITH n WHERE coalesce(n.edit_revision,0) = $revision "
+                "SET n.original_name = coalesce(n.original_name,n.name), "
+                "n.previous_name=n.name, n.previous_description=n.description, "
+                "n.edited_by=$actor, n.edited_at=datetime(), n.edit_revision=$revision+1, "
+                "n.name=$name, n.description=$description REMOVE n.description_embedding "
+                "RETURN " + self._node_fields("n"),
+                key=key, label=label, revision=revision, actor=actor, name=name, description=description,
+            ).data()
+        return rows[0] if rows else None
+
     def write_candidates(self, candidates: list[dict[str, Any]], session_id: str,
                          kb_id: str | None = None) -> dict[str, Any]:
         """写入确认候选（kb_id = PHASE-006 D6-8 库归属，source_session 类节点无 source_doc、

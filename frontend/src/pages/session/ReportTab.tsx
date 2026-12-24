@@ -1,14 +1,16 @@
-import { useState } from 'react'
+import { usePreferences } from '../../components/PersonalPreferences'
+import { Link, useLocation } from 'react-router-dom'
+import { useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { App, Alert, Button, Card, Drawer, Grid, Input, Modal, Radio, Select, Space, Table, Tag, Tooltip, Typography } from 'antd'
+import { App, Alert, Button, Card, Drawer, Grid, Input, Modal, Select, Space, Table, Tag, Tooltip, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { postReview, type Ir3, type Ir4, type Ir4Issue, type Ir5, type ReviewRecord } from '../../api/workflow'
-import { ApiError, getBlob } from '../../api/client'
+import { ApiError, getBlob, errText } from '../../api/client'
+import { downloadStep } from '../../api/downloadStep'
 import { listBases, type KbBase } from '../../api/kb'
 import { hasAnyRole, useAuthStore } from '../../stores/authStore'
-import { ReviewAnnotation } from '../../components/ReviewAnnotation'
 import { CandidateContent, CandidateDedupTag, CandidateKindTag, writebackToastText } from '../../components/CandidateContent'
-import { gateLabel, WRITEBACK_LABEL, checkLabel } from '../../lib/stageLabel'
+import { WRITEBACK_LABEL, checkLabel } from '../../lib/stageLabel'
 import { latestApprovedGate2 } from './comboView'
 import EChart, { CHART_COLORS } from '../../components/EChart'
 import type { EChartsCoreOption } from 'echarts/core'
@@ -30,14 +32,14 @@ const CSR_TOOLTIP =
 /** 覆盖率口径（T14.4，与 A4 agent coverage 注释同文案） */
 const COVERAGE_TOOLTIP =
   '验证覆盖率 = 已产出确定性判定的必检项数 ÷ 适用必检项总数 × 100。' +
-  '必检项 = 公式参数复算 + 适用军标表达式条目 + 已联动几何期望比对；' +
+  '必检项 = 公式参数复算 + 适用标准表达式条目 + 应检几何尺寸；' +
   '跳过/未验证项计入本指标分母（与 CSR 分母口径不同，两者并列互补）。'
 
 /** overall 三态徽标（T14.4）：incomplete=应检未检，不得显示为绿色通过 */
 function OVERALL_TAG({ overall }: { overall: Ir4['overall'] }) {
-  if (overall === 'fail') return <Tag color="error">总体结论 fail</Tag>
-  if (overall === 'incomplete') return <Tag color="warning">总体结论 incomplete（应检未检）</Tag>
-  return <Tag color="success">总体结论 pass</Tag>
+  if (overall === 'fail') return <Tag color="error">校验未通过</Tag>
+  if (overall === 'incomplete') return <Tag color="warning">验证不完整</Tag>
+  return <Tag color="success">校验通过</Tag>
 }
 
 /** 四级风险横条分布（ADR-011）：IR4 真实 issues 聚合；四级全列出，0 值如实显示为 0 */
@@ -89,6 +91,7 @@ export function ReportTab({
   ir3,
   reviews,
   pipelineStatus,
+  ir2Ready,
   ir2Empty,
   onDecided,
 }: {
@@ -101,9 +104,12 @@ export function ReportTab({
   reviews: ReviewRecord[]
   pipelineStatus?: string
   /** IR2 为 0 参数（降级生成）——A4 的 pass 是空转，需要显式提示避免误导 */
+  ir2Ready: boolean
   ir2Empty?: boolean
   onDecided: () => void
 }) {
+  const location = useLocation()
+  const { reportFormat } = usePreferences()
   const { message } = App.useApp()
   const screens = Grid.useBreakpoint()
   const roles = useAuthStore((s) => s.roles)
@@ -115,7 +121,7 @@ export function ReportTab({
   const basesQuery = useQuery({
     queryKey: ['kb-bases'],
     queryFn: listBases,
-    enabled: ir5?.writeback_status === 'pending' || ir5?.writeback_status === 'skipped',
+    enabled: canDecide && (ir5?.writeback_status === 'pending' || ir5?.writeback_status === 'skipped'),
   })
   const bases: KbBase[] = basesQuery.data?.bases ?? []
 
@@ -149,7 +155,7 @@ export function ReportTab({
         annotations: annotations.trim() ? [annotations.trim()] : [],
         ...(decision === 'approved' && targetKbId ? { kbId: targetKbId } : {}),
       })
-      if (decision === 'rejected') message.success('本次知识沉淀已跳过——候选不入库，会话流程结束')
+      if (decision === 'rejected') message.success('本次知识沉淀已跳过，候选内容未写入知识库')
       else if (effects.writeback === 'failed') message.warning(writebackToastText(effects.writeback))
       else message.success(effects.writeback ? writebackToastText(effects.writeback) : '知识归档完成')
       onDecided()
@@ -160,116 +166,125 @@ export function ReportTab({
     }
   }
 
-  // T11.5 Word 导出（P2-11）+ T15.6/C-1 双口径：工作稿（latest）/ 正式批准版（按批准组合读取校验）
+  // 工作稿使用当前有效版本，批准版使用审阅时锁定的版本，服务端复核批准凭证。
   const combo = latestApprovedGate2(reviews)
-  const [exporting, setExporting] = useState(false)
-  const [exportingFormal, setExportingFormal] = useState(false)
+  const approvedVersion = combo?.metadata.snapshot_combo?.IR3?.version
+  const busy = useRef(false)
+  const [exporting, setExporting] = useState('')
+  const [downloadError, setDownloadError] = useState('')
+  const formalReady = !!(combo?.metadata.snapshot_combo?.IR2?.version && approvedVersion &&
+    combo.metadata.snapshot_combo.IR4?.version)
 
-  async function downloadExport(path: string, fallbackExt: string, okText: string) {
-    const { blob, disposition } = await getBlob(path)
-    const m = /filename\*=UTF-8''([^;]+)/.exec(disposition ?? '')
-    const filename = m ? decodeURIComponent(m[1]) : `设计方案_${sessionId}.${fallbackExt}`
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    a.click()
-    URL.revokeObjectURL(url)
-    message.success(okText)
-  }
-
-  async function exportDocx() {
-    setExporting(true)
+  async function download(kind: 'docx' | 'pdf' | 'step', approved: boolean) {
+    if (busy.current || (kind === 'step' ? !approvedVersion : approved ? !formalReady : !ir2Ready)) return
+    const format = kind === 'docx' ? 'Word' : kind.toUpperCase()
+    const label = approved ? '批准版' : '工作稿'
+    busy.current = true
+    setExporting(label + format)
+    setDownloadError('')
     try {
-      await downloadExport(`/cad/sessions/${sessionId}/export/docx`, 'docx',
-        '已导出 Word 工作稿（未冻结组合，数据取当前 latest；内置模板，正式军标模板待授权后替换）')
+      const base = '/cad/sessions/' + sessionId
+      if (kind === 'step') {
+        await downloadStep(sessionId, approvedVersion)
+      } else {
+        const a = document.createElement('a')
+        const record = approved && combo ? '?record_id=' + encodeURIComponent(combo.record.id) : ''
+        const { blob, disposition } = await getBlob(base + '/export/' + kind + record)
+        const signature = await blob.slice(0, 4).text()
+        if (kind === 'pdf' ? signature !== '%PDF' : !signature.startsWith('PK')) {
+          throw new Error('收到的文件格式不正确，请刷新后重试。')
+        }
+        const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition ?? '')?.[1]
+        let filename = label + '_设计方案_' + sessionId + '.' + kind
+        if (encoded) {
+          try { filename = decodeURIComponent(encoded) } catch { /* 保留会话名 */ }
+        }
+        a.download = filename.replace(/[\\/:*?"<>|]/g, '_')
+        const url = URL.createObjectURL(blob)
+        a.href = url
+        window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+        document.body.appendChild(a)
+        try { a.click() } finally { a.remove() }
+      }
+      message.success('已请求下载' + label + ' ' + format)
     } catch (e) {
-      message.error(e instanceof ApiError ? e.message : '导出失败')
+      const reason = errText(e)
+      const unavailable = kind === 'pdf' && /DOCGEN_PDF_ENDPOINT|gotenberg|PDF 转换未配置/i.test(reason)
+      setDownloadError(unavailable
+        ? 'PDF 转换服务暂不可用，可先下载同一版本的 Word 文件。'
+        : label + ' ' + format + ' 下载失败。' + reason)
     } finally {
-      setExporting(false)
+      busy.current = false
+      setExporting('')
     }
   }
 
-  async function exportFormalDocx() {
-    if (!combo) return
-    setExportingFormal(true)
-    try {
-      await downloadExport(
-        `/cad/sessions/${sessionId}/export/docx?record_id=${encodeURIComponent(combo.record.id)}`,
-        'docx', '已导出正式批准版 Word（按批准组合读取并校验，含批准版本组合章）')
-    } catch (e) {
-      // 拒绝原因（组合失效/哈希不符等）由服务端 detail 明确返回
-      message.error(e instanceof ApiError ? e.message : '正式版导出失败')
-    } finally {
-      setExportingFormal(false)
-    }
-  }
-
-  // T13.5 PDF 导出（§5.2）：docx 模板链复用 → gotenberg(LibreOffice) 转换；未部署 503 如实
-  const [exportingPdf, setExportingPdf] = useState(false)
-  const [exportingFormalPdf, setExportingFormalPdf] = useState(false)
-  async function exportPdf() {
-    setExportingPdf(true)
-    try {
-      await downloadExport(`/cad/sessions/${sessionId}/export/pdf`, 'pdf',
-        '已导出 PDF 工作稿（未冻结组合，数据取当前 latest；内置模板，正式军标模板待授权后替换）')
-    } catch (e) {
-      message.error(e instanceof ApiError ? e.message : '导出失败')
-    } finally {
-      setExportingPdf(false)
-    }
-  }
-
-  async function exportFormalPdf() {
-    if (!combo) return
-    setExportingFormalPdf(true)
-    try {
-      await downloadExport(
-        `/cad/sessions/${sessionId}/export/pdf?record_id=${encodeURIComponent(combo.record.id)}`,
-        'pdf', '已导出正式批准版 PDF（与 Word 同一批准组合，数据一致）')
-    } catch (e) {
-      message.error(e instanceof ApiError ? e.message : '正式版导出失败')
-    } finally {
-      setExportingFormalPdf(false)
-    }
+  function downloadButtons(approved: boolean) {
+    const label = approved ? '批准版' : '工作稿'
+    const disabled = approved ? !formalReady : !ir2Ready
+    return (
+      <Space wrap size={8}>
+        {([reportFormat, reportFormat === 'pdf' ? 'docx' : 'pdf'] as const).map(kind => {
+          const format = kind === 'pdf' ? 'PDF' : 'Word'
+          return <Button key={kind} type={approved && kind === reportFormat ? 'primary' : 'default'}
+            disabled={disabled || !!exporting} loading={exporting === label + format}
+            onClick={() => void download(kind, approved)}>{label} {format}</Button>
+        })}
+        {approved && approvedVersion && (
+          <Button disabled={!!exporting} loading={exporting === label + 'STEP'}
+            onClick={() => void download('step', true)}>批准时 STEP v{approvedVersion}</Button>
+        )}
+      </Space>
+    )
   }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      <Card title="设计报告与交付物" size="small"
+        extra={ir3 && <Link to="../model" relative="path" state={location.state}>查看三维模型 →</Link>}>
+        <div style={{ display: 'grid', gap: 12 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', justifyContent: 'space-between' }}>
+            <div>
+              <Typography.Text strong>当前工作稿</Typography.Text>
+              <div style={{ fontSize: 12, color: 'var(--text-2)' }}>
+                {!ir2Ready ? '参数方案生成后可下载。' : !ir4 ? '可导出当前方案，暂不含校验结论。' : '包含当前有效的参数方案、溯源依据与校验结论。'}
+              </div>
+            </div>
+            {downloadButtons(false)}
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center', justifyContent: 'space-between',
+            paddingTop: 12, borderTop: '1px solid var(--hairline)' }}>
+            <div>
+              <Typography.Text strong>正式批准版</Typography.Text>
+              <div style={{ fontSize: 12, color: 'var(--text-2)' }}>
+                {formalReady ? '使用审阅批准时的方案、模型与校验记录，保留未决项。'
+                  : combo ? '历史批准记录缺少版本信息，无法导出批准版报告。' : '完成模型与校验审阅并批准后可下载。'}
+              </div>
+            </div>
+            {downloadButtons(true)}
+          </div>
+          {downloadError && <Alert type="error" showIcon message={downloadError} />}
+        </div>
+      </Card>
+
       <Card
-        title={<>IR4 合规校验报告 {ir4Version ? <Typography.Text code style={{ fontSize: 12 }}>v{ir4Version}</Typography.Text> : null}</>}
-        extra={
-          <Space size={8} wrap>
-            {ir4 ? <OVERALL_TAG overall={ir4.overall} /> : null}
-            <Tooltip title="工作稿：数据取当前 latest 有效版本，未冻结批准组合">
-              <Button size="small" loading={exporting} onClick={() => void exportDocx()}>工作稿 Word</Button>
-            </Tooltip>
-            <Tooltip title="工作稿：数据取当前 latest 有效版本，未冻结批准组合">
-              <Button size="small" loading={exportingPdf} onClick={() => void exportPdf()}>工作稿 PDF</Button>
-            </Tooltip>
-            <Tooltip title={combo ? `按批准组合（${combo.record.id.slice(0, 8)}…）读取并校验有效性与哈希，含批准版本组合章` : '需先在审阅关②完成 gate2 批准（生成组合凭证后可用）'}>
-              <Button size="small" type="primary" ghost disabled={!combo} loading={exportingFormal} onClick={() => void exportFormalDocx()}>正式批准版 Word</Button>
-            </Tooltip>
-            <Tooltip title={combo ? '与 Word 同一批准组合，数据一致' : '需先在审阅关②完成 gate2 批准'}>
-              <Button size="small" type="primary" ghost disabled={!combo} loading={exportingFormalPdf} onClick={() => void exportFormalPdf()}>正式批准版 PDF</Button>
-            </Tooltip>
-          </Space>
-        }
+        title={<>校验报告 {ir4Version ? <Typography.Text code style={{ fontSize: 12 }}>v{ir4Version}</Typography.Text> : null}</>}
+        extra={ir4 ? <OVERALL_TAG overall={ir4.overall} /> : null}
       >
         {!ir4 ? (
-          <Typography.Text type="secondary">IR4 尚未生成</Typography.Text>
+          <Typography.Text type="secondary">{ir3 ? '当前模型尚无校验结论，可在运行记录中查看进度。' : '三维模型生成后，系统会检查参数和几何尺寸。'}</Typography.Text>
         ) : (
           <>
             {ir2Empty && (
               <Alert
                 type="warning" showIcon style={{ marginBottom: 12 }}
                 message="本次校验基于空参数方案"
-                description="IR2 参数方案为 0 项（LLM 不可用时降级生成），A4 无实质检查项——总体结论为 incomplete（应检未检），不代表设计合规。建议到「审阅与参数」页签驳回并回退 A2，待 LLM 恢复后重算。"
+                description={<>当前方案没有可检查的参数，请在<Link to="../review" relative="path" state={location.state}>方案与审阅</Link>中核对后重新生成。</>}
               />
             )}
             <div style={{ marginBottom: 12, display: 'flex', alignItems: 'baseline', gap: 16, flexWrap: 'wrap' }}>
               <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                <Typography.Text type="secondary">CSR 约束满足率</Typography.Text>
+                <Typography.Text type="secondary">已检约束满足率</Typography.Text>
                 <Tooltip title={CSR_TOOLTIP}>
                   <Typography.Text strong style={{ fontSize: 22, cursor: 'help' }}>
                     {ir4.csr == null ? '—' : `${ir4.csr.toFixed(2)}%`}
@@ -277,7 +292,7 @@ export function ReportTab({
                 </Tooltip>
                 {ir4.csr == null && (
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    （无有效检查项，A-16 不显示 0%/100%）
+                    （无有效检查项）
                   </Typography.Text>
                 )}
               </div>
@@ -295,13 +310,17 @@ export function ReportTab({
                 </div>
               )}
             </div>
+            {ir4.overall === 'incomplete' && <Alert style={{marginBottom:12}} showIcon type="warning"
+              message={ir4.issues.some(i => i.constraint_id === 'CHK-RECIPE-COVERAGE')
+                ? '拖鱼配方的必需尺寸均计入覆盖率。满足率只统计已判定项，仍需复核未测尺寸和未决条件。'
+                : '满足率只统计已判定的约束。请一并检查未验证记录，勿将满足率理解为整机通过。'} />}
             {ir4.issues.length > 0 ? (
-              <div style={{ display: 'grid', gridTemplateColumns: screens.md ? 'minmax(280px, 340px) 1fr' : '1fr', gap: 16, alignItems: 'start' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: screens.lg ? 'minmax(230px, 28%) minmax(0, 1fr)' : '1fr', gap: 16, alignItems: 'start' }}>
                 <Card
-                  type="inner" size="small" title="风险等级分布"
+                  type="inner" size="small" title="校验记录分布"
                   styles={{ body: { paddingTop: 4 } }}
                 >
-                  <EChart option={severityChartOption(ir4.issues)} height={Math.max(140, ir4.issues.length * 24)} />
+                  <EChart option={severityChartOption(ir4.issues)} height={164} />
                 </Card>
                 <div style={{ minWidth: 0 }}>
                   <IssueExplorer issues={ir4.issues} />
@@ -316,7 +335,7 @@ export function ReportTab({
 
       {ir5 && (
         <Card
-          title={<>IR5 知识沉淀候选 {ir5Version ? <Typography.Text code style={{ fontSize: 12 }}>v{ir5Version}</Typography.Text> : null}</>}
+          title={<>知识入库候选 {ir5Version ? <Typography.Text code style={{ fontSize: 12 }}>v{ir5Version}</Typography.Text> : null}</>}
           extra={<Tag color={wbStatus === 'written' ? 'success' : wbStatus === 'skipped' ? 'default' : 'warning'}>{WRITEBACK_LABEL[wbStatus ?? ''] ?? wbStatus}</Tag>}
           styles={{ body: { padding: 0 } }}
         >
@@ -327,31 +346,31 @@ export function ReportTab({
               showIcon
               message={
                 knowledgeSkipped
-                  ? '本次沉淀已跳过：候选未写入图谱（候选如实保留）。如需补做，可直接「批准写入」，批准后照常入图。'
+                  ? '本次已跳过，未写入知识库。'
                   : pipelineStatus === 'completed' && knowledgePending
-                    ? '管线已完成，知识沉淀确认可随时补做（完成前未确认的候选不会自动入图）'
-                    : '知识审阅关（A-10）：未经人工确认不会写入图谱；重复项不静默覆盖。'
+                    ? '设计已完成，知识入库可稍后确认。'
+                    : wbStatus === 'written' ? '已将批准的知识写入图谱。' : wbStatus === 'confirmed' ? '已确认知识候选，请查看入库状态。' : '候选知识需经审阅批准后方可入库。'
               }
-              description="沉淀作用：过审方案提炼为知识（参数关系 / 设计案例 / 约束经验）写入图谱后，后续会话的 A1 检索与 A2 参数参考即可复用——系统随使用积累越用越准。"
+              description="入库后，其他设计会话可检索这些知识。是否入库不影响当前报告下载。"
               style={{ marginBottom: 10 }}
             />
             {knowledgePending && allDuplicates && (
               <Alert
                 type="info" showIcon style={{ marginBottom: 10 }}
                 message={`本会话 ${dupCount} 条候选均与知识库已有内容重复`}
-                description="A5 会把本会话知识与库内（图谱+语料）自动比对：全部重复说明方案参数均源自现有库、未产生新知识，属正常结果。可「全部跳过」直接关闭本次沉淀（推荐），「确认归档」也不会重复写入任何内容。"
+                description="可以全部跳过，也可确认归档。两种操作都不会重复写入知识。"
               />
             )}
-            {(knowledgePending || knowledgeSkipped) && (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 12, alignItems: 'start' }}>
+            {canDecide && (knowledgePending || knowledgeSkipped) && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(280px, 100%), 1fr))', gap: 12, alignItems: 'start' }}>
                 <div>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>裁决</Typography.Text>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>拟入库内容</Typography.Text>
                   <div style={{ marginTop: 6 }}>
-                    <Radio checked disabled>
+                    <Typography.Text>
                       {allDuplicates
                         ? `无新增知识（${dupCount} 条候选均与库内重复）`
                         : `确认 ${newCandidates.length} 条新增知识入图${dupCount > 0 ? `（另 ${dupCount} 条重复自动放弃）` : ''}`}
-                    </Radio>
+                    </Typography.Text>
                   </div>
                 </div>
                 <div>
@@ -368,8 +387,8 @@ export function ReportTab({
                     onChange={(v) => setTargetKbId(v)}
                     options={bases.map((b) => ({ value: b.id, label: b.is_default ? `${b.name}（默认）` : b.name }))}
                   />
-                  <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 10 }}>批注（可选，留痕到裁决记录）</Typography.Text>
-                  <Input.TextArea style={{ marginTop: 6 }} rows={2} value={annotations} onChange={(e) => setAnnotations(e.target.value)} placeholder="确认/放弃依据…" />
+                  <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 10 }}>入库说明（选填）</Typography.Text>
+                  <Input.TextArea style={{ marginTop: 6 }} rows={2} value={annotations} onChange={(e) => setAnnotations(e.target.value)} placeholder="填写确认或跳过的理由" />
                   <SpaceForButtons>
                     <Button size="small" type="primary" disabled={!canDecide} loading={submitting} onClick={confirmWrite}>
                       {allDuplicates ? '确认归档' : '批准写入'}
@@ -386,21 +405,9 @@ export function ReportTab({
       )}
 
       {reviews.length > 0 && (
-        <Card title="裁决历史" size="small" styles={{ body: { padding: 0 } }}>
-          <Table<ReviewRecord>
-            rowKey="id" size="small" dataSource={reviews} pagination={false}
-            columns={[
-              { title: '审阅关', dataIndex: 'gate', width: 110, render: (v) => gateLabel(v) },
-              { title: '裁决', dataIndex: 'decision', width: 90, render: (v) => <Tag color={v === 'approved' ? 'success' : 'error'}>{v === 'approved' ? '批准' : '驳回'}</Tag> },
-              {
-                title: '审阅人', key: 'reviewer', width: 110,
-                render: (_, r) => <span style={{ fontSize: 12 }}>{r.reviewer_name || (r.reviewer_id ? `${r.reviewer_id.slice(0, 8)}…` : '—')}</span>,
-              },
-              { title: '批注', key: 'a', render: (_, r) => <ReviewAnnotation record={r} /> },
-              { title: '时间', dataIndex: 'decided_at', width: 170, render: (v) => <span style={{ fontSize: 12 }}>{String(v).replace('T', ' ').slice(0, 19)}</span> },
-            ]}
-          />
-        </Card>
+        <Link to="../review#history" relative="path" state={location.state}>
+          查看裁决历史（{reviews.length} 条） →
+        </Link>
       )}
     </div>
   )
@@ -413,6 +420,7 @@ function SpaceForButtons({ children }: { children: React.ReactNode }) {
 /** U3.12 一致性检查交互化：风险汇总卡（可点筛选）+ 问题卡片 + 详情抽屉。
  *  分布图与分组列表保留（真实数据）；无「AI 修复建议」——无对应能力不放假按钮（A-16）。 */
 function IssueExplorer({ issues }: { issues: Ir4Issue[] }) {
+  const loc = useLocation()
   const [filter, setFilter] = useState<Ir4Issue['severity'] | null>(null)
   const [picked, setPicked] = useState<Ir4Issue | null>(null)
   const order: Ir4Issue['severity'][] = ['error', 'warning', 'unverified', 'info']
@@ -427,7 +435,7 @@ function IssueExplorer({ issues }: { issues: Ir4Issue[] }) {
           style={{ cursor: 'pointer', border: `1px solid ${filter === null ? 'rgba(14,116,144,.5)' : 'var(--border)'}`, background: filter === null ? 'var(--accent-bg)' : 'transparent', borderRadius: 8, padding: '8px 14px', minWidth: 96 }}
         >
           <div style={{ fontSize: 18, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>{issues.length}</div>
-          <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>全部问题</div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>全部记录</div>
         </div>
         {order.map((sev) => (
           <div
@@ -436,7 +444,7 @@ function IssueExplorer({ issues }: { issues: Ir4Issue[] }) {
             style={{ cursor: 'pointer', border: `1px solid ${filter === sev ? 'rgba(14,116,144,.5)' : 'var(--border)'}`, background: filter === sev ? 'var(--accent-bg)' : 'transparent', borderRadius: 8, padding: '8px 14px', minWidth: 96 }}
           >
             <div style={{ fontSize: 18, fontWeight: 700, color: counts[sev] > 0 ? chipColor[sev] : 'var(--text-3)', fontVariantNumeric: 'tabular-nums' }}>{counts[sev]}</div>
-            <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>{SEVERITY_META[sev].label}{sev === 'error' ? ' · 任一即 fail' : ''}</div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-2)' }}>{SEVERITY_META[sev].label}</div>
           </div>
         ))}
       </div>
@@ -465,14 +473,14 @@ function IssueExplorer({ issues }: { issues: Ir4Issue[] }) {
                 <div>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>关联对象</Typography.Text>
                   <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-3)', lineHeight: 2 }}>
-                    {params.length > 0 && <div>参数：{params.join('、')}</div>}
+                    {params.length > 0 && <div>参数：{params.map(id => <Link relative="path" state={loc.state} key={id} style={{marginRight:6}} to={"../evidence?param=" + encodeURIComponent(id)}>{id}</Link>)}</div>}
                     {feats.length > 0 && <div>特征：{feats.join('、')}</div>}
                   </div>
                 </div>
               )
             })()}
             <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-              修复动作由人工裁决（A-09：A4 只报告不改参数）；整改走审阅关驳回或参数更新，本抽屉不提供自动修复。
+              请在「方案与审阅」中核对参数，必要时驳回并重新生成。
             </Typography.Text>
           </div>
         )}
@@ -487,7 +495,7 @@ function IssueGroups({ issues, onPick }: { issues: Ir4Issue[]; onPick?: (i: Ir4I
     .map((sev) => ({ sev, items: issues.filter((i) => i.severity === sev) }))
     .filter((g) => g.items.length > 0)
   if (issues.length === 0) {
-    return <Typography.Text type="secondary">无问题项——各项检查通过。</Typography.Text>
+    return <Typography.Text type="secondary">当前列表无问题项，请以完整报告的校验结论为准。</Typography.Text>
   }
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -497,15 +505,16 @@ function IssueGroups({ issues, onPick }: { issues: Ir4Issue[]; onPick?: (i: Ir4I
             {SEVERITY_META[g.sev].label}（{g.items.length}）
           </Typography.Text>
           <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {g.items.map((i) => (
+            {g.items.map((i, index) => (
               <div
-                key={i.constraint_id}
+                key={i.constraint_id + ':' + index}
+                role={onPick ? 'button' : undefined} tabIndex={onPick ? 0 : undefined}
+                onKeyDown={e=>{if(onPick && (e.key==='Enter' || e.key===' ')){ e.preventDefault(); onPick(i) }}}
                 onClick={onPick ? () => onPick(i) : undefined}
                 style={{ cursor: onPick ? 'pointer' : undefined, border: '1px solid var(--border)', borderLeft: `3px solid ${g.sev === 'error' ? 'var(--err)' : g.sev === 'warning' ? 'var(--warn)' : g.sev === 'unverified' ? 'var(--text-3)' : 'var(--text-2)'}`, borderRadius: 6, padding: '8px 12px' }}
               >
                 <div style={{ fontSize: 12.5 }}>
                   <Tag color={SEVERITY_META[g.sev].color} style={{ marginInlineEnd: 6 }}>{checkLabel(i.constraint_id)}</Tag>
-                  <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-3)', marginRight: 6 }}>{i.constraint_id}</span>
                   {i.suggestion && <Tag color="warning">建议 {i.suggestion.replace('back_to_', '回退 ')}</Tag>}
                 </div>
                 {i.message && <div style={{ fontSize: 12, color: 'var(--text-2)', marginTop: 4, lineHeight: 1.7 }}>{i.message}</div>}
@@ -550,12 +559,12 @@ function CandidateTable({ candidates, ir3 }: { candidates: Ir5['candidates']; ir
   ]
   return (
     <Table
-      rowKey={(_, i) => String(i)}
+      rowKey={r => String(candidates.indexOf(r))}
       size="small"
       dataSource={candidates}
       columns={columns}
       pagination={false}
-      locale={{ emptyText: ir3 ? '本会话无候选知识' : 'IR5 尚未生成' }}
+      locale={{ emptyText: ir3 ? '本会话无候选知识' : '尚未提取候选知识' }}
     />
   )
 }

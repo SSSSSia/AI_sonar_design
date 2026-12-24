@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ConfigDict
 
 from api.authz import require_user, require_writer, require_admin
 from kb import parsers
@@ -28,7 +28,7 @@ router = APIRouter(prefix="/kb", dependencies=[Depends(require_user)])
 # ----------------------------------------------------------------------
 # T9.6：L1 缓存命中率（阶段 10 告警预留数据源；本进程=API 视角，worker 计数独立）
 # ----------------------------------------------------------------------
-@router.get("/status")
+@router.get("/cache/status")
 def kb_cache_status() -> dict[str, Any]:
     from storage import cache
 
@@ -69,14 +69,14 @@ def upload_document(
 
     doc = kb_store.create_document(
         filename=filename, fmt=fmt, size_bytes=len(data),
-        bucket=BUCKET_KB_DOCS, object_key=f"kb/{filename}", uploaded_by=uploaded_by,
+        bucket=BUCKET_KB_DOCS, object_key=f"{kb_store.new_doc_id()}/{filename}", uploaded_by=uploaded_by,
     )
     doc_id = doc["doc_id"]
     if base_id is not None:
         kb_store.add_docs_to_base(base_id, [doc_id], added_by=uploaded_by)
         kb_scope.invalidate()
     object_store.upload_bytes(
-        data, BUCKET_KB_DOCS, f"{doc_id}/{filename}",
+        data, BUCKET_KB_DOCS, doc["object_key"],
         content_type=file.content_type or "application/octet-stream",
     )
 
@@ -144,7 +144,11 @@ def delete_document(doc_id: str, user: str = Depends(require_admin)) -> dict:
         raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
     cleanup: dict = {"minio": False, "vectors": "skipped", "graph": "skipped"}
     try:
-        object_store.remove_object(doc["bucket"], doc["object_key"])
+        # Legacy uploads recorded kb/<filename> but wrote <doc_id>/<filename>.
+        key = doc["object_key"]
+        if key == f"kb/{doc['filename']}":
+            key = f"{doc_id}/{doc['filename']}"
+        object_store.remove_object(doc["bucket"], key)
         cleanup["minio"] = True
     except Exception as exc:
         logger.warning("KB 原件删除失败 doc_id=%s: %s", doc_id, exc)
@@ -169,6 +173,8 @@ def delete_document(doc_id: str, user: str = Depends(require_admin)) -> dict:
         cleanup["graph"] = f"failed: {exc}"
 
     kb_store.delete_document(doc_id)
+    from storage import kb_scope
+    kb_scope.invalidate()
     return {"doc_id": doc_id, "deleted": True, "cleanup": cleanup}
 
 
@@ -375,6 +381,8 @@ def trigger_build(req: BuildRequest | None = None, user: str = Depends(require_a
     """触发异步索引构建（§6 ⑤）：进度经任务状态 + 文档 build_detail 可查。"""
     from worker.tasks import kb_build_task
 
+    if req and req.doc_ids == []:
+        raise HTTPException(status_code=422, detail="请选择至少一份文档")
     task = kb_build_task.delay(req.doc_ids if req else None)
     return {"task_id": task.id, "state": task.state,
             "note": "构建三层（向量/图谱/语料）逐层如实记录，结果见 /kb/build/{task_id}"}
@@ -685,7 +693,7 @@ def kb_search(body: SearchBody) -> dict[str, Any]:
             # 单路级无此键 → None（诚实：非融合层级不造路名）
             "paths": h.get("paths"),
             # T17.3（ADR-016 §3）：融合混排中的图谱实体项 kind="graph"，chunk 项无此键
-            "kind": h.get("kind"),
+            "kind": h.get("kind"), "key": h.get("key"), "label": h.get("label"),
         }
         for h in (r.hits or [])[:10]
     ]
@@ -715,13 +723,55 @@ def _graph_store():
 
 
 @router.get("/graph")
-def graph(limit: int = 300) -> dict:
-    return _graph_store().graph_sample(limit=min(max(limit, 1), 500))
+def graph(limit: int = 300, q: str = "") -> dict:
+    store = _graph_store()
+    try:
+        opts = {"query": q.strip()} if q.strip() else {}
+        # 全图允许更多节点，名称检索及邻域查询仍保留各自的上限。
+        return store.graph_sample(limit=min(max(limit, 1), 500 if opts else 1000), **opts)
+    finally:
+        if hasattr(store, "close"):
+            store.close()
 
 
 @router.get("/graph/neighborhood")
-def graph_neighborhood(key: str, depth: int = 2, limit: int = 100) -> dict:
-    return _graph_store().neighborhood(key=key, depth=depth, limit=min(max(limit, 1), 300))
+def graph_neighborhood(key: str, depth: int = 2, limit: int = 100, label: str | None = None) -> dict:
+    store = _graph_store()
+    try:
+        opts = {"label": label} if label else {}
+        return store.neighborhood(key=key, depth=depth, limit=min(max(limit, 1), 300), **opts)
+    finally:
+        if hasattr(store, "close"):
+            store.close()
+
+
+class EditNode(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    label: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=128)
+    description: str = Field(max_length=4000)
+    revision: int = Field(ge=0)
+
+
+@router.patch("/graph/nodes/{key}")
+def edit_graph_node(key: str, body: EditNode, user: str = Depends(require_admin)) -> dict:
+    from storage import cache
+
+    store = _graph_store()
+    try:
+        try:
+            node = store.edit_entity(key=key, actor=user, **body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if node is None:
+            raise HTTPException(status_code=409, detail="节点已变更、停用或不存在，请刷新后重试")
+        # Old embeddings were cleared atomically. Never treat a failed re-embed as an edit failure.
+        cache.invalidate_kb()
+        embedded = store.refresh_edited_embedding(node)
+        invalidated = cache.invalidate_kb() >= 0
+        return {"node": node, "embedded": embedded, "invalidated": invalidated}
+    finally:
+        store.close()
 
 
 @router.get("/status")
@@ -766,11 +816,10 @@ def resolve_ref(doc_id: str, location: str, user: str = Depends(require_user)) -
     if doc is None:
         raise HTTPException(status_code=404, detail="出处文档已删除")
     chunks = kb_store.get_chunks(doc_id)
-    # location 精确匹配优先（管线 chunk.location 即解析页码/章节）；未命中给相邻原文兜底
-    text = next((c["text"] for c in chunks if c["location"] == location), None)
-    if text is None and chunks:
-        text = chunks[0]["text"]
-        location = chunks[0]["location"]
+    matches = [c["text"] for c in chunks if c["location"] == location]
+    if not matches:
+        raise HTTPException(status_code=404, detail="原文位置未匹配，请核对文档和页段")
+    text = "\n\n".join(matches)
     base_names = [t["base_name"] for t in kb_store._doc_base_tags([doc_id]) if t["doc_id"] == doc_id]
     return {
         "doc_id": doc_id,

@@ -17,7 +17,7 @@ from typing import Any, Optional
 import psycopg
 
 from app_config import DATABASE_URL
-from ir_contract import SCHEMA_VERSION
+from ir_contract import SCHEMA_VERSION, validate_ir
 
 logger = logging.getLogger("sonarcad.ir_store")
 
@@ -146,6 +146,27 @@ def save_snapshot(session_id: str, ir_type: str, content: dict[str, Any], create
     return version
 
 
+def claim_revalidation(session_id: str) -> bool:
+    """仅最新的 IR4 过期或缺失时抢占复验，避免重复点击触发两次 A4。"""
+    with _connect() as conn, conn.cursor() as cur:
+        cur.execute(
+            """WITH latest AS (
+                   SELECT DISTINCT ON (ir_type) ir_type, created_at, invalidated_at
+                   FROM ir_snapshots WHERE session_id = %s AND ir_type IN ('IR2','IR3','IR4')
+                   ORDER BY ir_type, version DESC
+               )
+               UPDATE design_sessions SET current_stage = 'A4', updated_at = now()
+               WHERE id = %s AND pipeline_status = 'paused' AND current_stage = 'gate2'
+                 AND (SELECT count(*) FROM latest WHERE ir_type IN ('IR2','IR3')
+                      AND invalidated_at IS NULL) = 2
+                 AND NOT EXISTS (SELECT 1 FROM latest WHERE ir_type = 'IR4'
+                      AND invalidated_at IS NULL AND created_at >=
+                      (SELECT max(created_at) FROM latest WHERE ir_type IN ('IR2','IR3')))""",
+            (session_id, session_id),
+        )
+        return cur.rowcount == 1
+
+
 def update_stage(session_id: str, stage: str) -> None:
     """更新会话当前阶段标记（A1..A5/gate）。"""
     with _connect() as conn, conn.cursor() as cur:
@@ -159,13 +180,15 @@ def get_session(session_id: str) -> Optional[dict[str, Any]]:
     """会话状态行（E1 提案回写校验 pipeline_status 用）。"""
     with _connect() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT id, pipeline_status, current_stage FROM design_sessions WHERE id = %s",
+            """SELECT s.id, s.pipeline_status, s.current_stage, p.name
+                 FROM design_sessions s LEFT JOIN projects p ON p.id = s.project_id
+                WHERE s.id = %s""",
             (session_id,),
         )
         row = cur.fetchone()
     if row is None:
         return None
-    return {"id": str(row[0]), "pipeline_status": row[1], "current_stage": row[2]}
+    return {"id": str(row[0]), "pipeline_status": row[1], "current_stage": row[2], "project_name": row[3]}
 
 
 def get_session_title(session_id: str) -> Optional[str]:
@@ -196,3 +219,101 @@ def mark_invalidated(session_id: str, ir_types: list[str]) -> list[str]:
     if invalidated:
         logger.info("IR 定向失效 session=%s types=%s（E1 回写）", session_id, invalidated)
     return invalidated
+
+
+class RevisionConflict(Exception):
+    """当前会话或审批版本与用户看到的状态不再匹配。"""
+
+
+def _lock_session(cur: psycopg.Cursor, session_id: str):
+    # 与审阅事务使用相同顺序，先锁会话，再读快照，避免旧窗口覆盖新一轮结果。
+    cur.execute("""SELECT pipeline_status, current_stage FROM design_sessions
+                   WHERE id = %s FOR UPDATE""", (session_id,))
+    return cur.fetchone()
+
+
+def commit_ir1_revision(session_id: str, expected_ir1_version: int | None,
+                        expected_ir2_version: int | None, objectives: list[dict], missing_items: list[str]
+                        ) -> tuple[int, list[str]] | None:
+    """仅在 gate1 修订一次。返回新版本和实际失效的类型，事务外再派发 A2。"""
+    with _connect() as conn, conn.cursor() as cur:
+        state = _lock_session(cur, session_id)
+        if state is None:
+            return None
+        if state != ("paused", "gate1"):
+            raise RevisionConflict("仅在方案审阅暂停时可修订需求，请刷新后核对当前阶段。")
+        cur.execute("""SELECT version, content FROM ir_snapshots
+                       WHERE session_id = %s AND ir_type = 'IR1' AND invalidated_at IS NULL
+                       ORDER BY version DESC LIMIT 1""", (session_id,))
+        ir1 = cur.fetchone()
+        cur.execute("""SELECT version, content FROM ir_snapshots
+                       WHERE session_id = %s AND ir_type = 'IR2' AND invalidated_at IS NULL
+                       ORDER BY version DESC LIMIT 1""", (session_id,))
+        ir2 = cur.fetchone()
+        # 无版本号的旧客户端只能修订首轮。即使下一次又停在 gate1，也不能重放旧提交。
+        expected = (expected_ir1_version, expected_ir2_version)
+        if expected == (None, None):
+            expected = (1, 1)
+        if not ir1 or not ir2 or (ir1[0], ir2[0]) != expected:
+            raise RevisionConflict("需求或方案的版本已变化或失效，请刷新后重新核对。")
+
+        from solver.parameter_policy import state
+        resolved = {o["dimension"] for o in objectives if o.get("explicit") is True and state(o) == "explicit"}
+        revised = {**ir1[1], "objectives": objectives,
+                   "missing_items": [m for m in missing_items if m not in resolved]}
+        # Derive provenance only from the locked server snapshot. It never authorizes a value.
+        previous_notes = revised.pop("parameter_confirmations", [])
+        confirmations = []
+        for o in objectives:
+            if o.get("explicit") is not True:
+                continue
+            name = o["dimension"]
+            if o in ir1[1].get("objectives", []):
+                confirmations.extend(c for c in previous_notes if c["dimension"] == name)
+                continue
+            for p in ir2[1].get("parameters", []):
+                if p.get("name") == name and state(p) in ("reference", "estimate", "inferred"):
+                    confirmations.append({"dimension": name, "version": ir2[0], "param_id": p["id"],
+                                          "source_ref": p.get("source_ref") or "",
+                                          "value": str(p["value"]), "unit": p.get("unit") or ""})
+                    break
+        if confirmations:
+            revised["parameter_confirmations"] = confirmations
+        if objectives != ir1[1].get("objectives") and revised.get("brief_notes"):
+            # 修订目标后，旧的数字描述不能以背景材料进入新任务。
+            previous = {str(o.get("value")) for o in ir1[1].get("objectives", [])
+                        if o.get("value") and o not in objectives}
+            revised["brief_notes"] = [
+                n for n in revised["brief_notes"] if not any(c.isdigit() for c in n["quote"])
+                and not any(v in n["quote"] for v in previous)
+            ]
+        content = validate_ir("IR1", revised)
+        cur.execute("""INSERT INTO ir_snapshots
+                       (session_id, ir_type, version, schema_version, content, created_by)
+                       SELECT %s, 'IR1', COALESCE(MAX(version), 0) + 1, %s, %s, 'user'
+                       FROM ir_snapshots WHERE session_id = %s AND ir_type = 'IR1'
+                       RETURNING version""",
+                    (session_id, SCHEMA_VERSION, json.dumps(content, ensure_ascii=False), session_id))
+        version = cur.fetchone()[0]
+        cur.execute("""UPDATE ir_snapshots SET invalidated_at = CURRENT_TIMESTAMP
+                       WHERE session_id = %s AND invalidated_at IS NULL
+                         AND ir_type IN ('IR2','IR3','IR4','IR5') RETURNING ir_type""", (session_id,))
+        invalidated = sorted({row[0] for row in cur.fetchall()})
+        cur.execute("""UPDATE design_sessions SET pipeline_status = 'running', current_stage = 'A2',
+                       updated_at = CURRENT_TIMESTAMP WHERE id = %s""", (session_id,))
+    return version, invalidated
+
+
+def fail_ir1_dispatch(session_id: str, version: int) -> bool:
+    """仅标记当前未产出 IR2 的这一轮，保留已提交的用户修订供 RETRY 使用。"""
+    with _connect() as conn, conn.cursor() as cur:
+        if _lock_session(cur, session_id) != ("running", "A2"):
+            return False
+        cur.execute("""UPDATE design_sessions SET pipeline_status = 'failed', updated_at = CURRENT_TIMESTAMP
+                       WHERE id = %s
+                         AND (SELECT MAX(version) FROM ir_snapshots WHERE session_id = %s
+                              AND ir_type = 'IR1' AND invalidated_at IS NULL) = %s
+                         AND NOT EXISTS (SELECT 1 FROM ir_snapshots WHERE session_id = %s
+                                         AND ir_type = 'IR2' AND invalidated_at IS NULL)""",
+                    (session_id, session_id, version, session_id))
+        return cur.rowcount == 1

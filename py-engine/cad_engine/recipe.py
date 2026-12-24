@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from cad_engine import quality, sandbox
+from solver import units
 
 
 def parse_recipe(source: str, origin: str = "<recipe>") -> tuple[dict[str, Any], list[dict]]:
@@ -59,7 +60,9 @@ def check_coverage_full(
 ) -> tuple[dict[str, float], list[str], dict[str, str]]:
     """check_coverage 完整形态（T19.7b @obj 会话绑定）：额外返回 id_map
     {schema_id: ir2 参数 id}——声明制 @obj 行的会话参数 id 来源。"""
-    params = list(ir2_params or [])
+    # 对旧版含同名案例与显式需求的快照也采用需求优先。
+    from solver.parameter_policy import execution_rows
+    params = sorted(execution_rows(ir2_params or []), key=lambda p: p.get("source_ref") != "IR1.objectives")
     used: set[int] = set()
     bound: dict[str, float] = {}
     id_map: dict[str, str] = {}
@@ -90,11 +93,18 @@ def check_coverage_full(
             continue
         used.add(hit)
         try:
-            bound[eid] = float(value)
+            converted = units.parameter_value(params[hit], str(e.get("unit") or ""))
+            if ((e.get("min") is not None and converted < float(e["min"])) or
+                    (e.get("max") is not None and converted > float(e["max"]))):
+                missing.append(f"{label}（超出范围 {e.get('min', '−∞')} ~ {e.get('max', '+∞')} {e.get('unit', '')}）")
+                continue
+            bound[eid] = converted
             if hit_pid:
                 id_map[eid] = hit_pid
+        except units.UnresolvableQuantity as exc:
+            missing.append(f"{label}（值不可数值化: {value}，{exc}）")
         except (TypeError, ValueError):
-            missing.append(f"{label}（值不可数值化: {value}）")
+            missing.append(f"{label}（配方范围配置有误）")
     return bound, missing, id_map
 
 

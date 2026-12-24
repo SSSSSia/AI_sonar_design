@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Ir1, KbSelection } from '../api/workflow'
-import { kbHitSummary } from '../pages/session/OverviewTab'
+import { kbHitSummary, citationTitle } from '../pages/session/OverviewTab'
 
 function ir1With(selection: KbSelection | undefined, refs: Ir1['retrieved_context']): Ir1 {
   return {
@@ -73,4 +73,9 @@ describe('kbHitSummary（PHASE-006 总览知识检索卡片）', () => {
     const out = kbHitSummary(ir1With(sel, [{ doc_id: 'd9', location: 'p1', snippet: '' }]))
     expect(out.groups.map((g) => g.kbKey)).toContain('unknown')
   })
+})
+
+it('检索卡片仅在标题一致时折叠公共前缀，保留不同来源定位', () => {
+  expect(citationTitle(['拖鱼 > 1 > 主体','拖鱼 > 2'],0)).toEqual({title:'拖鱼',labels:['1 > 主体','2']})
+  expect(citationTitle(['A > 1','B > 2',''],1)).toEqual({title:'资料 2',labels:['A > 1','B > 2','查看原文']})
 })

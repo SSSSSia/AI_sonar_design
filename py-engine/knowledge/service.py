@@ -17,13 +17,15 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger("sonarcad.knowledge")
 
+from llm import route
 from app_config import KNOWLEDGE_KB_DIR
+from knowledge.graphrag_sources import source_hits, source_stamp
 
 
 @dataclass
@@ -32,7 +34,7 @@ class RetrievalResult:
 
     refs = 来源引用列表 [{doc_id, location}]（E2 溯源最小单元，宪法 §6 ②）：
     - text 级：doc_id=来源文件名、location=段落序号（T3 分块管线上线后升级为页码/章节）
-    - local/basic 级：由 GraphRAG context 提供，当前为空（SDK 接入后补全）
+    - local/basic 级：只接受 GraphRAG Sources 中可逐字回切到索引的片段
     """
 
     content: str
@@ -40,8 +42,10 @@ class RetrievalResult:
     degraded_from: list[str] = field(default_factory=list)
     refs: list[dict[str, str]] = field(default_factory=list)
     # U3.10 知识检索 Tab：向量层逐块命中 [{doc_id, location, text, score}]（score=pgvector
-    # 真实距离，重排序开启时为重排序分）；非向量级为空——不造分数（A-16）。随 L1 缓存往返。
+    # 真实距离，重排序开启时为重排序分）；SDK 原文保留顺序且不造分数。随 L1 缓存往返。
     hits: list[dict[str, Any]] = field(default_factory=list)
+    # 单路+图的公开 hits 保留原文名次，批检索消费同次查询中的图实体（不解析展示文本）。
+    graph_hints: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -83,7 +87,8 @@ class GraphRAGService:
 
     def __init__(self, kb_dir: Optional[str | Path] = None, enable_kb_levels: bool = False):
         self.kb_dir = Path(kb_dir or KNOWLEDGE_KB_DIR).resolve()
-        self.sdk = _load_sdk(self.kb_dir)
+        # 全局 SDK 独立读取 settings.yaml，固定云路由下只允许业务图谱和文档检索。
+        self.sdk = None if route.pinned() else _load_sdk(self.kb_dir)
         self.enable_kb_levels = enable_kb_levels
         # T17.2（ADR-016 §2）：BM25 稀疏路开关——关闭=检索链行为与融合前逐字节一致（回滚保证）
         import app_config as _cfg
@@ -183,19 +188,27 @@ class GraphRAGService:
                 fusion_fp = f"bm25:1|fp:{get_bm25_retriever().fingerprint or 'na'}"
             except Exception:  # noqa: BLE001 - 指纹获取失败不影响检索主链
                 fusion_fp = "bm25:1|fp:err"
+        if kb_ids is None and getattr(self, "sdk", None) is not None:
+            # 摘要旧缓存没有 Sources。全局索引重建后不能复用旧文献归属。
+            fusion_fp = f"{fusion_fp}|sdk-sources:1|{source_stamp(self.kb_dir)}"
+        if route.pinned():
+            fusion_fp = f"{fusion_fp}|{route.PINNED}|embed:{int(route.cloud_embeddings())}"
         key = cache.kb_cache_key(query, kb_ids, fusion=fusion_fp)
         t0 = _t.perf_counter()
         cached = cache.get_json("kb", key)
+        if (cached is not None and "graph_hints" not in cached
+                and cached.get("level") in ("vector+graph", "bm25+graph")):
+            cached = None  # 旧结构缺少可回切的图实体，重取一次
         if cached is not None:
             result = RetrievalResult(
                 cached.get("content", ""), cached.get("level", "text"),
                 cached.get("degraded_from", []), cached.get("refs", []),
-                cached.get("hits", []),
+                cached.get("hits", []), cached.get("graph_hints", []),
             )
         else:
             result = self._query_uncached(query, kb_ids)
             if result.level not in ("text", "unavailable"):
-                cache.set_json(key, result.to_dict(), cache.TTL_KB_S)
+                cache.set_json(key, {**result.to_dict(), "graph_hints": result.graph_hints}, cache.TTL_KB_S)
         try:
             from observability.metrics import observe_kb_query
 
@@ -209,6 +222,12 @@ class GraphRAGService:
         scoped = kb_ids is not None
         doc_scope = self._scope_doc_ids(kb_ids) if scoped else None
         if scoped and not doc_scope:
+            # A case-only library may have no document chunks. Never pass an empty
+            # document scope to the global vector search.
+            if kb_ids and self.enable_kb_levels:
+                graph = self._try_neo4j(query, doc_scope=[], kb_ids=kb_ids)
+                if graph is not None:
+                    return RetrievalResult(graph[0], "graph", degraded, graph[1], graph[2])
             # T14.8（审查问题 9a 边界残留）：范围解析为空集（选定库无归属文档）——
             # 与文本级同口径如实 unavailable；不得把空列表传给向量检索退化成全库
             # （vector_store 语义「空列表=不过滤」）。
@@ -223,13 +242,13 @@ class GraphRAGService:
             # 第一级 local：图谱检索（无库范围时维持原行为）
             result = self._try_sdk("query_local_sync", query)
             if result is not None:
-                return RetrievalResult(result, "local", degraded)
+                return self._sdk_result(result, "local")
             degraded.append("local")
 
             # 第二级 basic：语义向量
             result = self._try_sdk("query_basic_sync", query)
             if result is not None:
-                return RetrievalResult(result, "basic", degraded)
+                return self._sdk_result(result, "basic")
             degraded.append("basic")
 
         if self.enable_kb_levels:
@@ -309,11 +328,11 @@ class GraphRAGService:
                 level = level_base + ("+graph" if graph_hit is not None else "")
                 if graph_hit is not None:
                     refs = _merge_refs(refs, graph_hit[1])
-                return RetrievalResult(content, level, degraded, refs, hits_out)
+                hints = graph_hit[2][:5] if graph_hit is not None and level_base != "hybrid" else []
+                return RetrievalResult(content, level, degraded, refs, hits_out, hints)
             if graph_hit is not None:
-                # T17.3：graph_hit 为 3 元组（content/refs/entity_hits）——graph-only 只用前两位
                 content, refs = graph_hit[0], graph_hit[1]
-                return RetrievalResult(content, "graph", degraded, refs)
+                return RetrievalResult(content, "graph", degraded, refs, graph_hit[2])
 
         # 兜底 text：关键词（语料按 doc 集合过滤；全空 = 范围内零语料，如实返回不可用）
         if scoped:
@@ -500,7 +519,7 @@ class GraphRAGService:
                 out: list[RetrievalResult] = []
                 for q, r in zip(queries, results):
                     if r.get("success"):
-                        out.append(RetrievalResult(r.get("response", ""), "local"))
+                        out.append(self._sdk_result(r, "basic" if r.get("level") == "basic" else "local"))
                     elif self.kb_text:
                         content, refs = self._search_text(q)
                         out.append(RetrievalResult(content, "text", ["local", "basic"], refs))
@@ -516,7 +535,11 @@ class GraphRAGService:
         # 逐条 query（scoped 时走库范围过滤路径；未 scoped 且无 SDK 时行为不变）
         out = []
         for q in queries:
-            out.append(self.query(q, kb_ids=kb_ids) if scoped else self.query(q))
+            result = self.query(q, kb_ids=kb_ids) if scoped else self.query(q)
+            if result.graph_hints:
+                # Agent 读取结构化命中，保留 kind=graph；不污染原文排名或缓存对象。
+                result = replace(result, hits=[*result.hits, *result.graph_hints], graph_hints=[])
+            out.append(result)
         return out
 
     # ------------------------------------------------------------------
@@ -586,11 +609,18 @@ class GraphRAGService:
     # ------------------------------------------------------------------
     # 内部
     # ------------------------------------------------------------------
-    def _try_sdk(self, method: str, query: str) -> Optional[str]:
+    def _sdk_result(self, result: dict, level: str) -> RetrievalResult:
+        # SDK 回答仅供展示。A1 取值只消费有逐字索引依据的 hits。
+        hits = source_hits(self.kb_dir, result.get("context"))
+        refs = [{"doc_id": h["doc_id"], "location": h["location"]} for h in hits]
+        return RetrievalResult(result.get("response", ""), level,
+                               ["local"] if level == "basic" else [], refs, hits)
+
+    def _try_sdk(self, method: str, query: str) -> Optional[dict]:
         try:
             result = getattr(self.sdk, method)(query)
             if result.get("success"):
-                return result.get("response", "")
+                return result
             logger.warning("%s 失败: %s", method, result.get("error", ""))
         except Exception as exc:
             logger.warning("%s 异常: %s", method, exc)

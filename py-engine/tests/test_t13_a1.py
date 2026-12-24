@@ -97,7 +97,8 @@ class TestContract:
         agent = A1Agent(llm=make_llm(GOOD_PLAN), kb_batch=broken)
         ir1 = agent.run({"raw_text": "需求"})
         validate_ir("IR1", ir1)
-        assert ir1["retrieved_context"]  # 错误如实进 snippet
+        assert ir1["retrieved_context"] == []  # 失败通过 missing_items 记录，不伪造命中
+        assert any("知识库检索无可用结果" in m for m in ir1["missing_items"])
 
 
 class TestParseLlmJson:

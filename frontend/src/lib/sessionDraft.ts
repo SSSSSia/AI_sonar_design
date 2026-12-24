@@ -14,9 +14,9 @@ export interface SessionDraft {
 
 const KEY = 'sonarcad.new-session.draft'
 
-export function loadDraft(): SessionDraft | null {
+export function loadDraft(scope = ''): SessionDraft | null {
   try {
-    const raw = localStorage.getItem(KEY)
+    const raw = localStorage.getItem(KEY + scope)
     if (!raw) return null
     const d = JSON.parse(raw) as SessionDraft
     return typeof d === 'object' && d !== null ? d : null
@@ -25,17 +25,17 @@ export function loadDraft(): SessionDraft | null {
   }
 }
 
-export function saveDraft(d: Omit<SessionDraft, 'savedAt'>): void {
+export function saveDraft(d: Omit<SessionDraft, 'savedAt'>, scope = ''): void {
   try {
-    localStorage.setItem(KEY, JSON.stringify({ ...d, savedAt: new Date().toISOString() }))
+    localStorage.setItem(KEY + scope, JSON.stringify({ ...d, savedAt: new Date().toISOString() }))
   } catch {
     /* 存储不可用（隐私模式等）→ 草稿功能静默降级，不阻塞填表 */
   }
 }
 
-export function clearDraft(): void {
+export function clearDraft(scope = ''): void {
   try {
-    localStorage.removeItem(KEY)
+    localStorage.removeItem(KEY + scope)
   } catch {
     /* 同上 */
   }

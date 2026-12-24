@@ -1,15 +1,19 @@
+import { MemoryPicker, useMemoryChoice } from './ProjectMemory'
+import { useAuthStore } from '../../stores/authStore'
 import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Alert, App, Button, Card, Form, Image, Input, Modal, Select, Typography, Upload } from 'antd'
 import { UploadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import { listProjects, createSession, fireEvent, uploadSessionAttachment, type AttachmentRef } from '../../api/sessions'
+import { getEngineHealth, getLlmProvider } from '../../api/llm'
 import { listBases } from '../../api/kb'
 import { errText } from '../../api/client'
 import type { Project } from '../../api/types'
 import { PageHeader } from '../../components/PageHeader'
 import { NewProjectModal } from '../../components/ProjectModals'
+import { listOrigin, steps } from '../../lib/workspace'
 import { checkNavGuard, setNavGuard } from '../../lib/navGuard'
 import { clearDraft, isDraftMeaningful, loadDraft, saveDraft, type SessionDraft } from '../../lib/sessionDraft'
 
@@ -29,15 +33,36 @@ interface FormValues {
 export default function NewSessionPage() {
   const navigate = useNavigate()
   const [params] = useSearchParams()
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   const queryClient = useQueryClient()
   const [form] = Form.useForm<FormValues>()
+  const requirement = Form.useWatch('requirement', form)
+  const choice = useMemoryChoice(Form.useWatch('projectId', form))
   const [submitting, setSubmitting] = useState(false)
   const [projectModal, setProjectModal] = useState(false)
   const [restored, setRestored] = useState<SessionDraft | null>(null)
   const [confirmNav, setConfirmNav] = useState<string | null>(null)
   const [images, setImages] = useState<{ file: File; preview: string }[]>([])
   const presetProjectId = params.get('project') ?? undefined
+  const scope = ':' + useAuthStore(s => s.username) + ':' + (presetProjectId || 'general')
+  const from: unknown = useLocation().state?.from
+  const fallback = presetProjectId ? '/sessions?project=' + encodeURIComponent(presetProjectId) : '/sessions'
+  const detail = typeof from === 'string' && from.match(/^\/sessions\/(?!new\/)[\w-]+\/([a-z]+)(?:\?.*)?$/)
+  const back = typeof from === 'string' && (
+    listOrigin({ from }) === from || (detail && steps.some(([key]) => key === detail[1]))
+  ) ? from : fallback
+  function example() {
+    const load = () => {
+      form.setFieldsValue({
+        title: '侧扫声呐拖鱼概念设计',
+        requirement: '请设计一款侧扫声呐拖鱼，按以下样例尺寸建立三维外形，全部以 mm 为单位。主体半径 100，主体耐压段长度 1200，首锥长度 150，首端小端半径 10，尾锥长度 100，尾端小端半径 15。翼弦长 400，单侧翼展 150，翼厚 10。拖曳环外半径 40、内半径 25、宽度 15、嵌入段长 20。请标明设计参数的来源和需要核查的条件。',
+      })
+      saveDraft(form.getFieldsValue(), scope)
+    }
+    if (form.getFieldValue('requirement') || form.getFieldValue('title')) {
+      modal.confirm({ title: '用示例替换当前标题和需求？', onOk: load })
+    } else load()
+  }
 
   const projectsQuery = useQuery({
     queryKey: ['projects'],
@@ -53,17 +78,17 @@ export default function NewSessionPage() {
 
   useEffect(() => {
     form.resetFields()
-    const d = loadDraft()
+    const d = loadDraft(scope)
     if (d) {
       form.setFieldsValue({ projectId: d.projectId, title: d.title, kbIds: d.kbIds, requirement: d.requirement })
       if (isDraftMeaningful(d)) setRestored(d)
     }
     // 显式入口的项目预选优先于草稿里的项目
-    if (presetProjectId && projects.some((p) => p.id === presetProjectId)) {
+    if (presetProjectId) {
       form.setFieldValue('projectId', presetProjectId)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [presetProjectId, projects.length])
+  }, [presetProjectId, scope])
 
   // 站内跳转守卫：表单有实质内容时弹确认，取消本次跳转
   useEffect(() => {
@@ -83,9 +108,9 @@ export default function NewSessionPage() {
   function leaveWith(mode: 'save' | 'discard') {
     if (mode === 'save') {
       const v = form.getFieldsValue()
-      saveDraft({ projectId: v.projectId, title: v.title, kbIds: v.kbIds, requirement: v.requirement })
+      saveDraft({ projectId: v.projectId, title: v.title, kbIds: v.kbIds, requirement: v.requirement }, scope)
     } else {
-      clearDraft()
+      clearDraft(scope)
     }
     setConfirmNav(null)
     setNavGuard(null)
@@ -107,7 +132,21 @@ export default function NewSessionPage() {
     })
   }
 
+  const ready = useQuery({
+    queryKey: ['new-design-ready'], retry: false, refetchInterval: 30000,
+    queryFn: async () => {
+      const [engine, model] = await Promise.all([getEngineHealth(), getLlmProvider()])
+      if (engine.broker !== 'ok' || engine.status !== 'ok') throw new Error('任务队列或执行服务异常')
+      if (!model?.name || model.enabled === false) throw new Error('请先配置可用的模型供应商')
+      return model.name
+    },
+  })
   async function submit(values: FormValues) {
+    if (!ready.isSuccess || submitting || choice.blocked) return
+    if (choice.ids.length && choice.projectId !== values.projectId) {
+      message.warning('所属项目已变化，请重新核对记忆选择。')
+      return
+    }
     setSubmitting(true)
     try {
       const kbIds = values.kbIds?.length ? values.kbIds : undefined
@@ -121,16 +160,25 @@ export default function NewSessionPage() {
           return
         }
       }
-      const session = await createSession({ ...values, kbIds, attachments: attachments.length ? attachments : undefined })
-      await fireEvent(session.id, 'START')
-      message.success('会话已创建，A1 需求解析已启动')
-      clearDraft()
+      const session = await createSession({
+        ...values, kbIds, attachments: attachments.length ? attachments : undefined,
+        ...(choice.ids.length ? { memoryIds: choice.ids } : {}),
+      })
+      try {
+        await fireEvent(session.id, 'START')
+        message.success('已启动需求解析')
+      } catch (error) {
+        message.warning('会话已保存，请在总览确认启动状态。' + errText(error))
+      }
+      clearDraft(scope)
       setImages([])
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
       void queryClient.invalidateQueries({ queryKey: ['projects'] })
-      navigate(`/sessions/${session.id}`)
+      setNavGuard(null)
+      navigate(`/sessions/${session.id}/overview`, { replace: true, state: { from: back } })
     } catch (e) {
       message.error(errText(e))
+      if (choice.ids.length) void choice.query.refetch()
     } finally {
       setSubmitting(false)
     }
@@ -138,7 +186,10 @@ export default function NewSessionPage() {
 
   return (
     <div style={{ maxWidth: 860, margin: '0 auto' }}>
-      <PageHeader title="新建设计会话" backTo="/" onBack={() => tryLeave('/')} />
+      <PageHeader title="新建设计会话" backTo={back} onBack={() => tryLeave(back)} />
+      {ready.isError && <Alert showIcon type="warning" style={{marginBottom:12}}
+        message="可继续编辑草稿，服务恢复后再提交" description={errText(ready.error)}
+        action={<Button onClick={() => void ready.refetch()}>重新检查</Button>} />}
       {restored && (
         <Alert
           type="info"
@@ -146,21 +197,22 @@ export default function NewSessionPage() {
           style={{ marginBottom: 12 }}
           message={`已恢复上次未提交的草稿（保存于 ${dayjs(restored.savedAt).format('HH:mm')}）`}
           action={
-            <Button size="small" danger onClick={() => { clearDraft(); form.resetFields(); setRestored(null) }}>
+            <Button size="small" danger onClick={() => { clearDraft(scope); form.resetFields(); setRestored(null) }}>
               清除
             </Button>
           }
         />
       )}
       <Card>
-        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 0 }}>
-          提交后需求原文固化为 IR0 不可变快照（A-04），作为全程溯源起点；流程从 A1 需求解析开始。
+        <Typography.Paragraph type="secondary" style={{ fontSize: 13, marginTop: 0 }}>
+          提交后系统会保存原始需求并生成参数方案。你可以先核对尺寸、选择建模方式，再开始三维建模。
         </Typography.Paragraph>
         <Form<FormValues>
+          disabled={submitting}
           form={form}
           layout="vertical"
           onFinish={submit}
-          onValuesChange={(_, allValues) => saveDraft(allValues)}
+          onValuesChange={(_, allValues) => saveDraft(allValues, scope)}
         >
           <Form.Item name="projectId" label="所属项目" rules={[{ required: true, message: '请选择项目' }]}>
             <Select
@@ -177,25 +229,37 @@ export default function NewSessionPage() {
               )}
             />
           </Form.Item>
-          <Form.Item name="title" label="会话标题" rules={[{ required: true, message: '请输入标题' }]}
+          <Form.Item name="title" label="会话标题" rules={[{ required: true, whitespace: true, message: '请输入标题' }]}
             extra="不超过 20 字，用于会话列表与总览展示">
             <Input placeholder="如：某型拖曳线列阵声呐方案设计" maxLength={20} showCount />
           </Form.Item>
+          <div style={{ display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,marginBottom:6 }}>
+            <label htmlFor="requirement"><span style={{color:'var(--err)'}}>* </span>设计需求</label>
+            <Button type="link" size="small" onClick={example}>填入拖鱼示例</Button>
+          </div>
+          <Form.Item
+            name="requirement"
+            rules={[{ required: true, whitespace: true, message: '请输入设计需求' }]}
+            extra="请写明设备类型、尺寸、单位和工况，生成后可审阅并选择 CAD 模板。"
+          >
+            <Input.TextArea aria-label="设计需求" autoSize={{minRows:5,maxRows:12}} placeholder={'设计一套拖曳线列阵声呐，主要要求如下：\n1. 工作深度…'} />
+          </Form.Item>
+          <MemoryPicker requirement={requirement} key={choice.scope} choice={choice} disabled={submitting} />
           <Form.Item
             name="kbIds"
             label="知识库（可多选）"
-            extra={bases.length === 0 ? undefined : '不选则由 Agent 根据需求自动圈定相关知识库，选择依据会记录在会话中'}
+            extra={bases.length === 0 ? undefined : '可指定所需的资料库，或在需求总览查看系统自动选库的依据。'}
           >
             <Select
               mode="multiple"
               allowClear
               maxTagCount="responsive"
-              placeholder="不选则由 Agent 自动选定相关知识库"
+              placeholder="自动选择相关知识库"
               loading={basesQuery.isLoading}
               options={bases.map((b) => ({ value: b.id, label: b.is_default ? `${b.name}（默认）` : b.name }))}
             />
           </Form.Item>
-          <Form.Item label="参考图片（可选，≤3 张）" extra="图片经 VLM 预读生成中文描述后随需求一并作为 A1 上下文；上传后随 IR0 快照留档不可撤回。">
+          <Form.Item label="参考图片（可选，≤3 张）" extra="系统将参考图片解析需求。提交后图片与原始需求一同存档，无法单独撤回。">
             <div>
               <Upload.Dragger
                 accept="image/*"
@@ -227,17 +291,10 @@ export default function NewSessionPage() {
               )}
             </div>
           </Form.Item>
-          <Form.Item
-            name="requirement"
-            label="设计需求（自然语言）"
-            rules={[{ required: true, message: '请输入设计需求' }]}
-            extra="A2 未给出的约束会标注来源，由人工裁决。"
-          >
-            <Input.TextArea rows={10} placeholder={'设计一套拖曳线列阵声呐，主要要求如下：\n1. 工作深度…'} />
-          </Form.Item>
+
           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <Button style={{ marginRight: 8 }} onClick={() => tryLeave('/')}>取消</Button>
-            <Button type="primary" htmlType="submit" loading={submitting}>提交并启动分析</Button>
+            <Button style={{ marginRight: 8 }} onClick={() => tryLeave(back)}>取消</Button>
+            <Button type="primary" htmlType="submit" disabled={!ready.isSuccess || choice.blocked} loading={submitting}>提交并启动分析</Button>
           </div>
         </Form>
       </Card>

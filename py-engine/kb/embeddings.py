@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from llm import route
 from app_config import KB_EMBED_DIM, KB_EMBED_MODEL, LLM_MAX_RETRIES
 
 logger = logging.getLogger("sonarcad.kb.embed")
@@ -20,12 +21,22 @@ def embed_texts(texts: list[str], timeout_s: int = 60, batch_size: int = 32) -> 
     if not texts:
         return []
     try:
+        fixed = route.pinned()
+        if fixed and not route.cloud_embeddings():
+            logger.info("未开启云端向量请求，保留关键词检索")
+            return None
+        if fixed and (KB_EMBED_MODEL != route.EMBED_MODEL or KB_EMBED_DIM != 1024):
+            logger.warning("云端向量配置不一致，跳过向量请求")
+            return None
         from llm.adapter import active_provider
 
         provider = active_provider()
     except RuntimeError as exc:
         logger.warning("embedding 跳过：无可用供应商 %s", exc)
         return None
+    if fixed:
+        from llm.sanitize import sanitize_text
+        texts = [sanitize_text(t)[0] for t in texts]
     url = provider.base_url.rstrip("/") + "/embeddings"
     headers = {"Authorization": f"Bearer {provider.api_key.get_secret_value()}"}
 
@@ -36,23 +47,25 @@ def embed_texts(texts: list[str], timeout_s: int = 60, batch_size: int = 32) -> 
                     url,
                     headers=headers,
                     json={"model": KB_EMBED_MODEL, "input": batch},
-                    timeout=timeout_s,
+                    timeout=timeout_s, trust_env=not fixed,
                 )
                 if resp.status_code != 200:
-                    logger.warning("embedding HTTP %s（第 %d 次）: %s",
-                                   resp.status_code, attempt + 1, resp.text[:200])
+                    logger.warning("embedding HTTP %s（第 %d 次）", resp.status_code, attempt + 1)
+                    if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                        return None
                     continue
                 data = sorted(resp.json()["data"], key=lambda d: d["index"])
                 vectors = [d["embedding"] for d in data]
                 if len(vectors) != len(batch):
                     logger.warning("embedding 返回数量不符 %d != %d", len(vectors), len(batch))
                     return None
-                if vectors and len(vectors[0]) != KB_EMBED_DIM:
-                    logger.warning("embedding 维度不符 %d != %d", len(vectors[0]), KB_EMBED_DIM)
+                if (any(len(v) != KB_EMBED_DIM for v in vectors)
+                        or [d["index"] for d in data] != list(range(len(batch)))):
+                    logger.warning("embedding 维度或结果顺序不符")
                     return None
                 return vectors
             except Exception as exc:
-                logger.warning("embedding 异常（第 %d 次）: %s", attempt + 1, exc)
+                logger.warning("embedding 异常（第 %d 次）: %s", attempt + 1, type(exc).__name__)
         return None
 
     out: list[list[float]] = []

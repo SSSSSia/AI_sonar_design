@@ -59,6 +59,13 @@ public class TaskPublisher {
         publish("sonarcad.a3", "task.a3", List.of(sessionId), Map.of());
     }
 
+    /** 返工绑定一次裁决。已有任务仍可只传会话 ID。 */
+    public void publishRework(String sessionId, String stage, String reviewId) {
+        if (!List.of("A1", "A2", "A3").contains(stage)) throw new IllegalArgumentException("返工阶段无效");
+        String name = stage.toLowerCase(java.util.Locale.ROOT);
+        publish("sonarcad." + name, "task." + name, List.of(sessionId), Map.of("review_id", reviewId));
+    }
+
     /** A4 合规校验任务（T2.1） */
     public void publishA4Task(String sessionId) {
         publish("sonarcad.a4", "task.a4", List.of(sessionId), Map.of());

@@ -23,26 +23,33 @@ import os
 import subprocess
 import sys
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
 from agents.a3_cad.geometry_link import link_params
+from observability import agent_trace
+from agents.a3_cad.step_feedback import inspect_step
 from agents.a3_cad.identity import (
     build_candidate_mapping,
     build_param_mapping,
     parse_display_transforms,
     parse_object_declarations,
 )
-from agents.a3_cad.prompts import (
-    DOMAIN_REF_PATTERNS,
-    PROMPT_VERSION,
-    build_fix_prompt,
-    build_system_prompt,
+from agents.a3_cad.prompt_context import (
+    OUTPUT_TOKENS,
+    GenerationPrompt,
+    compact_prompt,
+    generation_prompt,
+    output_limit,
+    params_block,
+    task_block,
 )
+from agents.a3_cad.prompts import PROMPT_VERSION, build_fix_prompt, build_system_prompt
+from llm.context_window import require_fit
 import app_config as _cfg
 from app_config import A3_LEGACY_MAPPING, CAD_GEO_LINK_TOL_PCT, CAD_INSPECT_TIMEOUT_S, REF_CODE_DIR
 from cad_engine import recipe, sandbox, validators
+from .towfish_dimensions import apply_dimensions, declared_dimensions, identify_faces
 from cad_engine.reference import CodeSearchService, strip_markdown
 from cad_engine.vision_check import run_vision_check
 from ir_contract import validate_ir
@@ -53,19 +60,11 @@ logger = logging.getLogger("sonarcad.a3")
 GEOMETRY_INSPECT_CLI = Path(__file__).resolve().parents[2] / "cad_engine" / "geometry_inspect.py"
 
 
+@agent_trace.traced("cad.upload")
 def _upload_artifacts(session_id: str, step_file: Path, script: str) -> tuple[dict[str, str], dict[str, str]]:
     """产物按次版本化落桶（T14.5，审查问题 4a）：{sid}/a3/{token}/ 前缀每次生成
     唯一——旧产物不被覆盖（A-12），引用附 sha256，历史 IR3 快照各自可复现。"""
-    token = f"{time.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
-    step_ref = object_store.upload_artifact(
-        step_file, object_store.BUCKET_STEP_MODELS,
-        f"{session_id}/a3/{token}/sonar_model.step",
-    )
-    script_ref = object_store.upload_text(
-        script, object_store.BUCKET_CAD_SCRIPTS,
-        f"{session_id}/a3/{token}/generated_script.py",
-    )
-    return step_ref, script_ref
+    return object_store.upload_a3_pair(session_id, step_file, script)
 
 
 def _metrics():
@@ -78,6 +77,13 @@ def _metrics():
         return None
 
 
+@agent_trace.traced("cad.inspect")
+def _checked_step(*args, **kwargs):
+    outcome = inspect_step(*args, **kwargs)
+    agent_trace.counts(accepted=bool(outcome["ok"]), retryable=bool(outcome.get("retryable")))
+    return outcome
+
+
 class A3Agent:
     def __init__(self, llm: Any = None, fix_max_rounds: int = 3, execute_timeout_s: int = 300):
         self._llm = llm
@@ -86,15 +92,20 @@ class A3Agent:
         self._ref_service = CodeSearchService(REF_CODE_DIR or None)
 
     # ------------------------------------------------------------------
-    def run(self, session_id: str, ir2: dict[str, Any], attempt: int = 0) -> dict[str, Any]:
+    @agent_trace.traced("a3.model")
+    def run(self, session_id: str, ir2: dict[str, Any], attempt: int = 0,
+            revision: str | None = None) -> dict[str, Any]:
         """IR2 → IR3。产物落 MinIO（step-models / cad-scripts 分桶，object_key 按会话组织）。
 
-        attempt（T19.6，ADR-019 决策 5）：重派采样序号（调用方=worker 传既有 IR3 快照数
-        含已失效；缺省 0=首派，缓存键材料不变）——gate 驳回 rework 换序号即换键，缓存回声
-        根治（「沙箱一次通过但语义驳回」的产物不再被 rework 命中）。"""
+        attempt 为逻辑采样序号。首派无意见时兼容旧键，同一次返工重放复用结果。
+        revision 仅用于脚本生成和修复，不能修改已确认的 IR2 或覆盖确定性配方。"""
+        from solver.parameter_policy import cad_input
+        ir2 = cad_input(ir2)
         design_doc = ir2["design_document"]
-        if self._llm is None:
-            raise RuntimeError("A3 依赖 LLM 生成 CadQuery 脚本，当前无可用供应商")
+        if design_doc.startswith("> ⚠ 降级模式："):
+            # A2 降级时把原始检索包留给人工复核。不得据此匹配模板或作为建模说明回灌。
+            design_doc = design_doc.partition("\n\n## 检索摘录\n\n")[0]
+        revision = (revision or "").strip()
 
         # Step 1: 参考范例 + 代码生成（L1 codegen 缓存，T9.6 键=IR2 参数指纹；T16.0 A0-3 起
         # 键另含生成配置指纹（范例/提示词/领域规则版本），值=JSON envelope 可追溯旧生成配置；
@@ -104,7 +115,17 @@ class A3Agent:
         # T19.4（ADR-019 决策 3）：IR2 权威 device_type → 元数据精确选例优先（未识别=None
         # →词法/融合路径逐字节回滚）；device_type 与 ref 检索的先后关系不变（键材料前置）
         dt = str(ir2.get("device_type") or "").strip() or None
-        ref_code, match_info = self._ref_service.select_reference(design_doc, device_type=dt)
+        if ir2.get("cad_plan"):
+            ref_code, match_info = self._ref_service.resolve_plan(ir2)
+        else:
+            ref_code, match_info = self._ref_service.select_reference(design_doc, device_type=dt)
+        is_recipe = (match_info or {}).get("kind") == "recipe"
+        if is_recipe and revision:
+            raise RuntimeError(
+                "参数化配方不能按文字意见修改。请返回方案审阅，先调整参数或更换建模策略，再重新生成。"
+            )
+        if not is_recipe and self._llm is None:
+            raise RuntimeError("当前建模策略需要模型供应商，请先配置服务或选用匹配的参数化配方")
         if match_info:
             # score 缺省合法（exact_type 无相似度打分，A-16 不造值——T19.7 真链抓获）
             logger.info(
@@ -126,10 +147,27 @@ class A3Agent:
             provider_tag = f"{p.base_url}|{p.model}"
         except Exception:  # noqa: BLE001 - 无供应商（单测/降级）时退化指纹
             provider_tag = ""
-        ref_fingerprint = f"{match_info['catalog_version']}:{match_info['sha256']}" if match_info else None
+        ref_fingerprint = (
+            ":".join(str(match_info.get(k, "")) for k in
+                     ("catalog_version", "sha256", "kind", "ref_id", "grade", "domain"))
+            if match_info else self._ref_service.last_reason
+        )
+        # 窗口大小和本地分词配置可改变实际注入的范例。缓存须区分整份、摘录、摘要和撤下。
+        prepared = None
+        if ref_code and not is_recipe:
+            prepared = generation_prompt(design_doc, ir2.get("parameters", []), ref_code, domain, revision)
+            ref_fingerprint = f"{ref_fingerprint or ''}:{prepared.reference_mode}"
+            logger.info("A3 参考范例注入方式=%s，原文字符数=%d", prepared.reference_mode, len(ref_code))
+        # 窗口变化时，受限输出生成的脚本不可挤占完整输出的缓存。
+        if not is_recipe:
+            cap = prepared.max_tokens if prepared else output_limit()
+            if cap != OUTPUT_TOKENS:
+                ref_fingerprint = f"{ref_fingerprint or ''}:max_tokens={cap}"
+        # 首派保留原键。返工时隔离会话和批注，并将外层键（含 attempt）传给模型层。
+        scope = cache.fingerprint("a3-rework-v1", session_id, revision) if attempt or revision else None
         cache_key = cache.codegen_cache_key(
             ir2, provider_tag, ref_fingerprint, PROMPT_VERSION, validators.DOMAIN_RULES_VERSION,
-            attempt=attempt,
+            attempt=attempt, scope=scope,
         )
         cached = cache.get_json("codegen", cache_key)
         _gen_fresh = False
@@ -151,9 +189,14 @@ class A3Agent:
                 # 缓存语义照旧（Step 2/3 不区分来源）
                 script, gen_meta = self._build_from_recipe(ref_code, match_info, ir2, domain)
             else:
-                script = self._generate(design_doc, ir2.get("parameters", []), ref_code, domain)
+                sampling = {"cache_scope": cache_key, "revision": revision} if scope else {}
+                if prepared:
+                    sampling["prepared"] = prepared
+                script = self._generate(design_doc, ir2.get("parameters", []), ref_code, domain, **sampling)
+                mode = prepared.reference_mode if prepared else "none"
                 gen_meta = {
-                    "ref": match_info,
+                    "ref": match_info if mode not in ("omitted", "none") else None,
+                    "reference_mode": mode,
                     "ref_reason": self._ref_service.last_reason,
                     "generation_source": "fresh_llm",
                     "domain": domain,
@@ -173,28 +216,41 @@ class A3Agent:
         if not script.strip():
             raise RuntimeError(f"CadQuery 代码生成为空: {'; '.join(errors)}")
 
-        # Step 3: 沙箱执行 + 修复循环（A-13 有界）
-        t_sbx = time.perf_counter()
-        result = sandbox.run_in_subprocess(script, self._timeout_s)
-        if _m:
-            _m.observe_a3_sandbox(time.perf_counter() - t_sbx, result["ok"])
+        # Step 3: script faults and measured geometry faults share a single repair budget.
+        # Cached scripts are executed and measured again. Never edit a deterministic recipe.
         fix_round = 0
-        while not result["ok"] and fix_round < self._fix_max_rounds:
-            fix_round += 1
-            logger.warning(
-                "A3 执行失败（第 %s/%s 轮修复）: %s", fix_round, self._fix_max_rounds, result["error"]
-            )
-            script = self._fix(script, result["error"], domain)
-            script = validators.auto_fix_patterns(script, domain)
+        while True:
             t_sbx = time.perf_counter()
             result = sandbox.run_in_subprocess(script, self._timeout_s)
             if _m:
                 _m.observe_a3_sandbox(time.perf_counter() - t_sbx, result["ok"])
+            stage = "沙箱错误"
+            if result["ok"]:
+                stage = "STEP 实测不符"
+                result_files = result.get("step_files")
+                if not result_files:
+                    raise RuntimeError("沙箱缺少 STEP 产物，无法验收。")
+                step_file = result_files[0]
+                result = _checked_step(step_file, ir2.get("parameters", []), dt or "",
+                                      timeout_s=max(1, min(self._timeout_s, 60)))
+                if result["ok"]:
+                    break
+                if not result["retryable"]:
+                    raise RuntimeError(result["error"])
+            if is_recipe or fix_round >= self._fix_max_rounds:
+                break
+            fix_round += 1
+            logger.warning("A3 %s（第 %s/%s 轮修复）: %s", stage, fix_round,
+                           self._fix_max_rounds, result["error"])
+            feedback = stage + "（JSON 字符串）\n" + json.dumps(result["error"], ensure_ascii=False)
+            feedback += "\n\n" + task_block(design_doc, ir2.get("parameters", []), revision)
+            script = self._fix(script, feedback, domain)
+            script = validators.auto_fix_patterns(script, domain)
         if _m:
             _m.observe_fix_rounds(fix_round)
         if not result["ok"]:
             raise RuntimeError(
-                f"CadQuery 执行在 {self._fix_max_rounds} 轮修复后仍失败: {result['error']}"
+                f"CadQuery 执行在 {fix_round} 轮修复后仍失败: {result['error']}"
             )
         # 缓存写入（T16.4 deposit 实战教训）：仅「首轮生成且沙箱一次通过」的脚本进缓存——
         # 失败/修复产物不缓存（旧语义非空即写，导致 gate 驳回→rework 同 IR2 指纹同键命中
@@ -205,7 +261,6 @@ class A3Agent:
         # Step 4: 产物落 MinIO（D-10；IR 只存引用）。T14.5（审查问题 4a）：路径按次
         # 版本化——历史产物不被后续生成覆盖（A-12），引用带 sha256 供独立下载核对；
         # 旧 IR3 快照引用各自的对象，任意历史版本可完整复现。
-        step_file = result["step_files"][0]
         step_ref, script_ref = _upload_artifacts(session_id, step_file, script)
         # T18.2（ADR-017）：视觉校验旁路（CAD_VISION_CHECK 默认关）——Step4 落盘后的
         # 可选步骤，best-effort 永不抛（判词是 gate2 参考信号，失败如实 skipped 不阻断）；
@@ -214,7 +269,7 @@ class A3Agent:
         if _cfg.CAD_VISION_CHECK:
             vision_check = run_vision_check(session_id, str(step_file))
         return self._build_ir3(script, step_ref, script_ref, ir2, step_file, fix_round, gen_meta,
-                               vision_check=vision_check)
+                               vision_check=vision_check, step_check=result)
 
     # ------------------------------------------------------------------
     def _build_from_recipe(self, recipe_source: str, match_info: dict[str, Any],
@@ -292,6 +347,7 @@ class A3Agent:
         fix_round: int,
         gen_meta: dict[str, Any] | None = None,
         vision_check: dict[str, Any] | None = None,
+        step_check: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """IR3 组装（T7.3 重写）：features 由 STEP 实测分段构造，长度类参数自动联动
         （geometry_link.link_params），未联动如实 null——不再按参数 id 批量造占位镜像
@@ -348,7 +404,24 @@ class A3Agent:
             # A3_LEGACY_MAPPING，默认开；置 0 恢复 T15.2 口径=省略字段）。无结构锚时 verified
             # 仅限唯一最优候选，并列/被占用如实 ambiguous/unmatched（歧义可见，A-16）。
             decls = parse_object_declarations(script)
-            if decls:
+            ref = (gen_meta or {}).get("ref") or {}
+            # 管理页可自定义 ref_id，按导出器相同的来源与文件名识别历史配方。
+            towfish = ((gen_meta or {}).get("generation_source") == "deterministic_recipe"
+                       and ref.get("file") == "towfish_recipe.py")
+            if towfish and (decls or A3_LEGACY_MAPPING):
+                # 该配方熔合成一个实体。保留 @obj 身份，避免把网格片段误认成设计部件。
+                cylinders = inspect.get("axial_cylinders", [])
+                planes = inspect.get("plane_bounds", [])
+                discs = inspect.get("axial_discs", [])
+                if decls:
+                    param_mapping = declared_dimensions(params, features, decls, cylinders, planes, discs)
+                else:
+                    param_mapping = apply_dimensions(
+                        params, features, build_candidate_mapping(params, parts, CAD_GEO_LINK_TOL_PCT),
+                        cylinders, planes, discs)
+                summary["detail"] += (" · 按 STEP 圆柱面和端面复核，熔合后的拖曳环宽度与嵌入段长需人工确认"
+                                      if identify_faces(cylinders) else " · 主体与拖曳环圆柱面无法唯一识别，请人工复核")
+            elif decls:
                 param_mapping = build_param_mapping(decls, parts, params, CAD_GEO_LINK_TOL_PCT)
                 if param_mapping:
                     n_ok = sum(1 for o in param_mapping["objects"] if o["status"] == "verified")
@@ -369,6 +442,9 @@ class A3Agent:
                         sum(1 for o in param_mapping["objects"] if o["status"] == "unmatched"),
                     )
 
+        if step_check and step_check.get("solid_count"):
+            summary["detail"] += (f" · STEP 回读通过，{step_check['solid_count']} 个有效实体，"
+                                  f"修复 {fix_round} 轮")
         ir3_payload: dict[str, Any] = {
             "cadquery_script": script,
             "step_file": step_ref,
@@ -433,63 +509,35 @@ class A3Agent:
         return payload
 
     # ------------------------------------------------------------------
-    @staticmethod
-    def _params_block(params: list[dict[str, Any]]) -> str:
-        """T15.1（B-1，ADR-014 §3）：完整 IR2 参数 JSON 注入——脚本取数的唯一权威
-        事实源（结构化值替代正文散文；注入的是 IR2 已算值，不违反 A-08——该约束
-        管公式求值，不管建模取数）。"""
-        if not params:
-            return ""
-        return (
-            "\n\n## 结构化参数表（IR2 参数快照，建模取数的唯一权威事实源）\n"
-            "以下 JSON 为本设计已确认的全部参数（value+unit 为权威值，derivation 为其计算依据）。\n"
-            "脚本中的尺寸常量必须与这些值一致（按单位换算）；若设计文档正文与参数表矛盾，"
-            "以参数表为准并在注释中说明矛盾点。\n"
-            f"```json\n{json.dumps(params, ensure_ascii=False, indent=2, default=str)}\n```\n"
-        )
+    _params_block = staticmethod(params_block)  # 兼容直接调用旧入口
 
     def _generate(self, design_doc: str, params: list[dict[str, Any]], ref_code: str,
-                  domain: str | None = None) -> str:
-        """LLM 生成（A0-5：system prompt 与领域注入模板按匹配领域选择，未注册领域
-        只有通用段——其他类型不误用拖曳阵强制建模模式。T15.1：附加完整 IR2 参数
-        JSON 注入，参数快照为脚本取数权威事实源）。"""
-        user_msg = (
-            f"根据以下设计文档生成完整的 CadQuery Python 脚本：\n\n{design_doc}"
-            + self._params_block(params)
-        )
-        if ref_code:
-            # 领域注入模板（A0-5）：通用语句 +（仅注册领域）领域专属"必须复制"模式；
-            # 无匹配领域时不注入任何领域模式（其他类型不误用拖曳阵强制模式）
-            injection = (
-                "以下是一份参考代码，展示了 CadQuery 建模的标准模式和 API 用法。\n"
-                "你需要从中提取【建模模式】，然后用设计文档的参数独立生成代码。\n\n"
-            )
-            injection += DOMAIN_REF_PATTERNS.get(domain or "", "")
-            injection += (
-                "【必须替换的内容】（来自设计文档，不来自参考代码）：\n"
-                "- 所有组件名称、数量、尺寸参数\n- 配色方案（Color 值）\n"
-                "- 空间布局参数（坐标偏移量等）\n- 组件列表和装配顺序\n\n"
-                f"```python\n{ref_code}\n```\n\n---\n\n"
-            )
-            user_msg = injection + user_msg
+                  domain: str | None = None, *, cache_scope: str | None = None,
+                  revision: str = "", prepared: GenerationPrompt | None = None) -> str:
+        request = prepared or generation_prompt(design_doc, params, ref_code, domain, revision)
+        require_fit(request.messages, request.max_tokens)
         raw = self._llm.chat(
-            [
-                {"role": "system", "content": build_system_prompt(domain)},
-                {"role": "user", "content": user_msg},
-            ],
-            max_tokens=8192,
+            request.messages,
+            cache_scope=cache_scope,
+            max_tokens=request.max_tokens,
             temperature=0.2,
             timeout_s=900,
         )
         return strip_markdown(raw)
 
+    @agent_trace.traced("cad.repair")
     def _fix(self, code: str, error_message: str, domain: str | None = None) -> str:
+        cap = output_limit()
+        compact = compact_prompt(cap)
+        messages = [
+            {"role": "system", "content": build_system_prompt(domain, compact=compact)},
+            {"role": "user", "content": build_fix_prompt(domain, compact=compact) % (error_message, code)},
+        ]
+        require_fit(messages, cap)
         raw = self._llm.chat(
-            [
-                {"role": "system", "content": build_system_prompt(domain)},
-                {"role": "user", "content": build_fix_prompt(domain) % (error_message, code)},
-            ],
-            max_tokens=8192,
+            messages,
+            use_cache=False,  # 同一脚本重复报错时，不能继续复用已验证失败的修复结果。
+            max_tokens=cap,
             temperature=0.2,
             timeout_s=900,
         )

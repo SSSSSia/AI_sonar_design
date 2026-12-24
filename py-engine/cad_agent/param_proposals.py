@@ -20,6 +20,7 @@ import re
 from typing import Any
 
 from agents.a3_cad.geometry_link import UNIT_TO_MM
+from solver import units
 
 # 低于该偏差百分比不产提案（几何实测噪声/浮点抖动不算变更）
 MIN_DELTA_PCT = 1.0
@@ -147,7 +148,7 @@ def diff_proposals(ir2: dict[str, Any], baseline_ir3: dict[str, Any], new_ir3: d
 
 
 def sync_derivation(derivation: str, old_native: float, new_native: float, note: str,
-                    symbol: str | None = None) -> str:
+                    symbol: str | None = None, *, manual: bool = False) -> str:
     """derivation 同步：原地替换目标符号的 symbol=数值 + 尾部修订记录（T14.2）。
 
     替换定位（审查问题 5b：不再"首个 ≈旧值"盲替换——width/length 同值会串改）：
@@ -182,7 +183,8 @@ def sync_derivation(derivation: str, old_native: float, new_native: float, note:
         note = f"{note}（推导含 {len(matches)} 个同值符号，定位失败未内联替换，仅留痕）"
 
     # 修订记录不带 "符号=" 形态，避免进入符号表（A-16 留痕要求）
-    out = f"{out}\n\n> E1 实测修订：{note}（原 {old_text} → {new_text}，来源 geometry_inspect 实测）".strip()
+    origin = "人工修订" if manual else "geometry_inspect 实测"
+    out = f"{out}\n\n> E1 {'人工' if manual else '实测'}修订：{note}（原 {old_text} → {new_text}，来源 {origin}）".strip()
     return out
 
 
@@ -223,7 +225,7 @@ def cascade_dependents(ir2: dict[str, Any], changed_ids: list[str],
             continue
         old_value = p.get("value")
         p["value"] = round(result.value, 4)
-        inputs_text = ", ".join(f"{s}={inputs[s]}" for s in spec.symbols)
+        inputs_text = ", ".join(f"{s}={result.inputs[s]}" for s in spec.symbols)
         p["derivation"] = (
             f"{result.derivation}"  # 结构化重建（推导文本不再承担事实存储）
             f"\n\n> {note_prefix} 依赖重算：上游 {inputs_text} → {spec.name} "
@@ -267,6 +269,8 @@ def apply_proposals(ir2: dict[str, Any], applied: list[dict[str, Any]], round_no
             continue
         note = f"微调 r{round_no} {a['param_name']}（{a['param_id']}）"
         p["value"] = a["new_value"]
+        if p.get("source_type") != "formula":
+            p.update(source_type="estimated", source_ref="E1/geometry")
         p["derivation"] = sync_derivation(str(p.get("derivation") or ""),
                                           float(a["old_value"]), float(a["new_value"]), note,
                                           symbol=_own_symbol(p, float(a["old_value"])))
@@ -278,7 +282,9 @@ def apply_proposals(ir2: dict[str, Any], applied: list[dict[str, Any]], round_no
             "| 参数ID | 名称 | 原值 | 实测值 | 单位 | 偏差 |\n|---|---|---|---|---|---|\n"
             + "\n".join(lines))
     new_ir2["design_document"] = doc
-    return new_ir2
+    from services.design_memory import refresh_review
+    from solver.parameter_policy import with_usage
+    return refresh_review(with_usage(new_ir2))
 
 
 def apply_forward_update(ir2: dict[str, Any], param_id: str, new_value: float,
@@ -292,12 +298,18 @@ def apply_forward_update(ir2: dict[str, Any], param_id: str, new_value: float,
     param = next((p for p in new_ir2.get("parameters") or [] if str(p.get("id")) == str(param_id)), None)
     if param is None:
         raise KeyError(f"参数不存在: {param_id}")
-    old_value = _num(param.get("value"))
+    if param.get("source_type") == "formula":
+        raise ValueError("计算结果由公式生成，请修改对应的输入参数")
+    old = units.parameter_quantity(param)
+    old_value = old.value
+    if old.unit and param.get("unit") in (None, "", "-", "—"):
+        param["unit"] = old.unit
+    param.update(source_type="estimated", source_ref="E1/manual")
     note = f"E1 正向更新（{reason or '人工修订'}）"
     param["value"] = new_value
     param["derivation"] = sync_derivation(str(param.get("derivation") or ""),
                                           float(old_value), float(new_value), note,
-                                          symbol=_own_symbol(param, float(old_value)))
+                                          symbol=_own_symbol(param, float(old_value)), manual=True)
     doc = str(new_ir2.get("design_document") or "")
     unit = str(param.get("unit") or "")
     doc += (f"\n\n## 修订记录（E1 正向参数更新）\n\n"
@@ -306,4 +318,6 @@ def apply_forward_update(ir2: dict[str, Any], param_id: str, new_value: float,
             f"- 理由：{reason or '—'}\n"
             f"- 后续：CAD 将按新参数重新建模（A3 重算），经审阅关②复审")
     new_ir2["design_document"] = doc
-    return new_ir2
+    from services.design_memory import refresh_review
+    from solver.parameter_policy import with_usage
+    return refresh_review(with_usage(new_ir2))

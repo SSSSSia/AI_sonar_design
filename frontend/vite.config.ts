@@ -15,8 +15,9 @@ export default defineConfig({
             if (id.includes('echarts') || id.includes('zrender')) return 'vendor-echarts'
             if (id.includes('d3-') || id.includes('/d3/')) return 'vendor-d3'
             if (id.includes('antd') || id.includes('@ant-design') || id.includes('rc-')) return 'vendor-antd'
-            if (id.includes('react') || id.includes('scheduler')) return 'vendor-react'
-            return 'vendor-misc'
+            if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return 'vendor-react'
+            // 其余依赖交给 Rollup，避免把 React 适配器与底层库分入相互引用的包。
+            return undefined
           }
         },
       },

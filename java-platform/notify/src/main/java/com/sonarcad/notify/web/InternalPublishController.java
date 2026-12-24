@@ -25,7 +25,7 @@ import java.util.Set;
 @RequestMapping("/internal/sessions/{sid}/messages")
 public class InternalPublishController {
 
-    private static final Set<String> ALLOWED_TYPES = Set.of("task_progress", "log", "review_request", "ir_updated");
+    private static final Set<String> ALLOWED_TYPES = Set.of("task_progress", "log", "review_request", "ir_updated", "cad_tune_updated");
 
     private final SessionWebSocketHandler handler;
     private final NotificationService notifications;

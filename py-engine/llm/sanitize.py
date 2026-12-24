@@ -2,7 +2,7 @@
 """LLM 前置内容键值脱敏（T11.6，设计 §9.3 纵深防御；宪法 §10 红线扩展到 LLM 出站内容）。
 
 出站 prompt/消息在送供应商（含未来 vLLM 私有化实例）前做键值脱敏：
-- 密钥/token 形态：sk- 前缀 key、Bearer 后随 token、api_key/token 赋值；
+- 密钥/token 形态：sk-、pk- 前缀 key、Bearer 后随 token、api_key/token 赋值；
 - 密码赋值：password/passwd 形态；
 - 连接串：带凭据的 URL（user:pass@host）；
 - .env 键值对形态（KEY 语义名 + 高熵值）。
@@ -26,7 +26,7 @@ def _enabled() -> bool:
 
 # 类别 → 出站文本中的形态（按序匹配，先专后泛）
 PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("api_key", re.compile(r"sk-[A-Za-z0-9_-]{12,}")),
+    ("api_key", re.compile(r"(?:sk|pk)-[A-Za-z0-9_-]{12,}")),
     ("bearer_token", re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{12,}")),
     ("api_key", re.compile(r"(?i)(api[_-]?key|apikey)\s*[=:：]\s*[\"']?[A-Za-z0-9._/~+-]{8,}")),
     ("token", re.compile(r"(?i)\btoken\s*[=:：]\s*[\"']?[A-Za-z0-9._/~+-]{12,}")),

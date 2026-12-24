@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """T2.3 A5 知识沉淀单测：候选生成（LLM/兜底）+ 去重 + A-10 未确认绝不入图 + writeback 端点。"""
 
+import json
 import sys
 from pathlib import Path
 
@@ -25,8 +26,9 @@ def _param(pid, name, value, source_type, unit="-"):
 
 def _ir2():
     return {"design_document": "# 样例\n", "parameters": [
-        _param("P-001", "阵元总数", 16, "estimated", "个"),
-        _param("P-002", "阵元间距", 1.5, "case", "m"),
+        dict(_param("P-001", "阵元总数", 16, "estimated", "个"), source_ref="IR1.objectives"),
+        dict(_param("P-002", "阵元间距", 1.5, "estimated", "m"), source_ref="IR1.objectives"),
+        _param("P-005", "文献间距", 7.5, "case", "m"),
         _param("P-003", "指向性指数 DI", 12.0412, "formula", "dB"),
         _param("P-004", "坏参数", 999, "formula", "dB"),  # 将被 IR4 error 点名
     ]}
@@ -43,8 +45,10 @@ def _ir4():
 class FakeLlmA5:
     def __init__(self, raw=None, exc=None):
         self.raw, self.exc = raw, exc
+        self.calls = []
 
     def chat(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
         if self.exc:
             raise self.exc
         return self.raw
@@ -79,7 +83,7 @@ class FakeGraph:
 # ----------------------------------------------------------------------
 
 def test_fallback_candidates_deterministic_and_pending():
-    """LLM 断供：formula→constraint、case→case 兜底；状态恒 pending（A-10）。"""
+    """LLM 断供：formula→constraint、已确认参数→case 兜底；状态恒 pending（A-10）。"""
     from agents.a5_knowledge.agent import A5Agent
 
     ir5 = A5Agent().run(None, _ir2(), _ir4())
@@ -89,6 +93,7 @@ def test_fallback_candidates_deterministic_and_pending():
     # 被 error 点名的 P-004 不得出现在任何候选 params/expression
     dumped = str(ir5)
     assert "P-004" not in dumped and "999" not in dumped
+    assert "文献间距" not in dumped and "阵元间距" in dumped
 
 
 def test_llm_candidates_sanitized_against_ir2():
@@ -112,6 +117,69 @@ def test_llm_candidates_sanitized_against_ir2():
     assert types == ["constraint", "case", "relation"]
     case = next(c for c in ir5["candidates"] if c["type"] == "case")
     assert [p["name"] for p in case["payload"]["params"]] == ["阵元间距"]
+
+
+def test_a5_prompt_budget_checks_full_messages_and_output(monkeypatch):
+    from agents.a5_knowledge.agent import A5Agent
+    from llm.context_window import input_cost
+
+    monkeypatch.delenv("SONAR_TOKENIZER_JSON", raising=False)
+    monkeypatch.setenv("SONAR_CONTEXT_TOKENS", "32768")
+    llm = FakeLlmA5(raw='{"candidates":[]}')
+    agent = A5Agent(llm=llm)
+    refs = {"ir2_version": 3, "ir4_version": 2}
+    expected = A5Agent().run(None, _ir2(), _ir4(), source_refs=refs)
+    agent.run(None, _ir2(), _ir4())
+    (messages, kwargs), = llm.calls
+    budget = input_cost(messages) + kwargs["max_tokens"]
+
+    monkeypatch.setenv("SONAR_CONTEXT_TOKENS", str(budget))
+    agent.run(None, _ir2(), _ir4())
+    assert len(llm.calls) == 2
+    monkeypatch.setenv("SONAR_CONTEXT_TOKENS", str(budget - 1))
+    assert agent.run(None, _ir2(), _ir4(), source_refs=refs) == expected
+    monkeypatch.setenv("SONAR_CONTEXT_TOKENS", "32768")
+    huge = {"objectives": [{"dimension": "说明", "explicit": True, "value": "超长" * 20000}]}
+    assert agent.run(huge, _ir2(), _ir4(), source_refs=refs) == expected
+    assert len(llm.calls) == 2
+    assert expected["writeback_status"] == "pending"
+
+
+def test_a5_measurement_results_are_not_constraints():
+    from agents.a5_knowledge.agent import A5Agent
+
+    ir4 = {"overall": "pass", "issues": [
+        {"constraint_id": key, "severity": "info", "message": "实测 15 mm，偏差 0.00%"}
+        for key in ("CHK-SEM-DIAMETER", "CHK-GEO-NUM")
+    ]}
+    ir4["issues"].append({"constraint_id": "OTHER", "severity": "warning", "message": "复核来源"})
+    raw = json.dumps({"candidates": [
+        {"type": "constraint", "payload": {"name": "半径与实测值一致性"}},
+        {"type": "constraint", "payload": {"name": "半径复核", "expression": "参数值与实测值偏差为 0%"}},
+        {"type": "constraint", "payload": {"name": "校验要求", "expression": "偏差＝0.00％"}},
+        {"type": "constraint", "payload": {"name": "公差", "expression": "参数值与实测值偏差 ≤ 2%"}},
+        {"type": "constraint", "payload": {"name": "DI 公式", "expression": "DI=10lgN"}},
+        {"type": "constraint", "payload": {"name": "核查", "expression": "实测值不一致时应复核"}},
+        {"type": "constraint", "payload": {"name": "区间", "expression": "允许偏差为 0% 至 2%"}},
+        {"type": "case", "payload": {"name": "本次实测值一致", "params": [{"name": "阵元间距"}]}},
+    ]})
+    llm = FakeLlmA5(raw=raw)
+    ir5 = A5Agent(llm=llm).run(None, _ir2(), ir4)
+    (messages, _), = llm.calls
+    prompt = messages[-1]["content"]
+    assert "实测 15 mm" not in prompt and "复核来源" in prompt
+    assert [c["payload"]["name"] for c in ir5["candidates"]] == [
+        "公差", "DI 公式", "核查", "区间", "本次实测值一致",
+    ]
+    assert ir5["writeback_status"] == "pending"
+
+
+def test_a5_only_measurement_constraints_use_vetted_fallback():
+    from agents.a5_knowledge.agent import A5Agent
+
+    llm = FakeLlmA5(raw='{"candidates":[{"type":"constraint","payload":'
+                        '{"name":"半径与实测值一致性","expression":"参数值与实测值偏差为 0%"}}]}')
+    assert A5Agent(llm=llm).run(None, _ir2(), _ir4()) == A5Agent().run(None, _ir2(), _ir4())
 
 
 def test_llm_failure_falls_back():
@@ -286,7 +354,8 @@ def test_neo4j_store_validation_errors():
 @pytest.fixture()
 def client(monkeypatch):
     from api.main import app
-
+    from storage import session_meta
+    monkeypatch.setattr(session_meta, "get_kb_ids", lambda sid: ["test-kb"])
     return TestClient(app)
 
 
