@@ -26,7 +26,7 @@ public class IrSnapshotController {
     }
 
     @GetMapping("/{type}")
-    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer')")
+    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer') and @sessionAccess.canRead(authentication,#p0)")
     public ApiResponse<Map<String, Object>> latest(@PathVariable String sid, @PathVariable String type) {
         String irType = normalize(type);
         IrSnapshotEntity snapshot = irSnapshotMapper.selectOne(
@@ -48,7 +48,7 @@ public class IrSnapshotController {
     }
 
     @GetMapping("/{type}/versions")
-    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer')")
+    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer') and @sessionAccess.canRead(authentication,#p0)")
     public ApiResponse<List<Map<String, Object>>> versions(@PathVariable String sid, @PathVariable String type) {
         String irType = normalize(type);
         List<IrSnapshotEntity> rows = irSnapshotMapper.selectList(
@@ -68,7 +68,7 @@ public class IrSnapshotController {
      *  与 latest 端点同构；历史版本本就是不可变审计对象（A-12），失效版本仍可读（invalidated 标注，
      *  正式导出的有效性裁决在服务端导出链，不在此处）。 */
     @GetMapping("/{type}/versions/{version}")
-    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer')")
+    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer') and @sessionAccess.canRead(authentication,#p0)")
     public ApiResponse<Map<String, Object>> version(@PathVariable String sid, @PathVariable String type,
                                                     @PathVariable int version) {
         String irType = normalize(type);

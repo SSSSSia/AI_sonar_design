@@ -41,7 +41,12 @@ def write_extractions_to_graph(store: Any, extractions: list[dict[str, Any]], do
                 "ON CREATE SET n.name = $name, n.source_doc = $doc, "
                 "n.description = $desc, n.created_at = datetime(), n.deprecated = false, "
                 "n:KnowledgeEntity "
-                "ON MATCH SET n.source_doc = coalesce(n.source_doc, $doc), n:KnowledgeEntity",
+                "ON MATCH SET n:KnowledgeEntity, "
+                "n.source_doc = CASE WHEN n.deprecated AND n.superseded_by IS NULL "
+                "THEN $doc ELSE coalesce(n.source_doc, $doc) END, "
+                "n.description = CASE WHEN n.deprecated AND n.superseded_by IS NULL "
+                "THEN $desc ELSE n.description END, "
+                "n.deprecated = CASE WHEN n.superseded_by IS NULL THEN false ELSE n.deprecated END",
                 key=key, name=e["name"], doc=doc_id,
                 desc=str((e.get("payload") or {}).get("description") or ""),
             )
@@ -57,7 +62,10 @@ def write_extractions_to_graph(store: Any, extractions: list[dict[str, Any]], do
             session.run(
                 "MATCH (a {key: $src}), (b {key: $dst}) "
                 f"MERGE (a)-[rel:`{rel}`]->(b) "
-                "ON CREATE SET rel.source_doc = $doc, rel.description = $desc",
+                "ON CREATE SET rel.source_doc = $doc, rel.description = $desc "
+                "ON MATCH SET rel.source_doc = CASE WHEN rel.deprecated THEN $doc ELSE rel.source_doc END, "
+                "rel.description = CASE WHEN rel.deprecated THEN $desc ELSE rel.description END, "
+                "rel.deprecated = false",
                 src=src_key, dst=dst_key, doc=doc_id,
                 desc=str(payload.get("description") or ""),
             )
@@ -86,6 +94,16 @@ def _refresh_text_corpus() -> int:
 # 单文档构建
 # ----------------------------------------------------------------------
 def build_one(doc_id: str) -> dict[str, Any]:
+    from storage import kb_cleanup
+
+    try:
+        with kb_cleanup.exclusive(doc_id):
+            return _build_locked(doc_id)
+    except kb_cleanup.Busy:
+        return {"doc_id": doc_id, "error": "文档正在处理，请稍后重试"}
+
+
+def _build_locked(doc_id: str) -> dict[str, Any]:
     doc = kb_store.get_document(doc_id)
     if doc is None:
         return {"doc_id": doc_id, "error": "文档不存在"}
@@ -186,6 +204,9 @@ def delete_doc_vectors(doc_id: str) -> int | str:
     from kb.vector_store import ChunkVectorStore
 
     vs = ChunkVectorStore()
-    if not vs.available():
-        return "skipped: 向量库不可用"
-    return vs.delete_doc(doc_id)
+    try:
+        if not vs.available():
+            return "skipped: 向量库不可用"
+        return vs.delete_doc(doc_id)
+    finally:
+        vs.close()

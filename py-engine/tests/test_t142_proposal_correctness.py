@@ -152,26 +152,21 @@ def test_confirm_merges_and_marks_superseded(client, patched, monkeypatch):
 
     rows = [_row("P-001", 120, 1, "2026-10-08T10:00:00", "p1"),
             _row("P-001", 140, 2, "2026-10-08T11:00:00", "p2")]
-    marks = []
     monkeypatch.setattr(proposal_store, "list_for_session",
                         lambda sid, status=None: rows if status == "proposed" else [])
-    monkeypatch.setattr(proposal_store, "mark",
-                        lambda ids, status, by, applied_ir2_version=None:
-                        marks.append((list(ids), status)) or len(ids))
-
     r = client.post("/api/v1/cad-agent/sessions/s-1/param-proposals/confirm", headers=ADMIN,
-                    json={})
+                    json={"expected_ir2_version":1,"expected_ir3_version":3,"proposal_ids":["p1","p2"]})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["applied"] == 1 and body["ir2_version"] == 2
     assert body["superseded"] == ["p1"]
     new_ir2 = patched["saved"][-1][1]
     assert new_ir2["parameters"][0]["value"] == 140  # 终值不被 r1 的 120 反向覆盖
-    assert (["p2"], "applied") in marks and (["p1"], "superseded") in marks
+    assert patched["marks"] == {"applied": ["p2"], "superseded": ["p1"]}
 
 
 def test_confirm_double_submit_hits_retry_path(client, patched, monkeypatch):
-    """重复确认：无 proposed 但有 applied → 仅重派（幂等，不产生新 IR2 版本）。"""
+    """已处理的提案不能再次生成 IR2 或重派。"""
     from storage import proposal_store
 
     applied_row = _row("P-001", 140, 2, "2026-10-08T11:00:00", "p2")
@@ -180,19 +175,12 @@ def test_confirm_double_submit_hits_retry_path(client, patched, monkeypatch):
     calls = {"redispatch": 0}
     monkeypatch.setattr(proposal_store, "list_for_session",
                         lambda sid, status=None: [] if status == "proposed" else [applied_row])
-    monkeypatch.setattr("api.cad_agent._redispatch_a4",
-                        lambda sid: calls.__setitem__("redispatch", calls["redispatch"] + 1))
-
     r = client.post("/api/v1/cad-agent/sessions/s-1/param-proposals/confirm", headers=ADMIN,
-                    json={})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["applied"] == 0 and body["redispatched"] is True
-    assert calls["redispatch"] == 1
-    assert len(patched["saved"]) == 0  # 幂等：不追加 IR2 版本
+                    json={"expected_ir2_version":1,"expected_ir3_version":3,"proposal_ids":["p1","p2"]})
+    assert r.status_code == 409
+    assert not patched["saved"]
 
 
-# ----------------------------------------------------------------------
 # pytest fixture：client + patched（与 test_t122_forward 同款）
 # ----------------------------------------------------------------------
 @pytest.fixture()
@@ -204,7 +192,7 @@ def client():
 
 @pytest.fixture()
 def patched(monkeypatch):
-    from storage import ir_store, param_update_store
+    from storage import ir_store, cad_revision
 
     state = {
         "session": {"id": "s-1", "pipeline_status": "paused", "current_stage": "gate2"},
@@ -217,21 +205,10 @@ def patched(monkeypatch):
     monkeypatch.setattr(ir_store, "get_session", lambda sid: state["session"])
     monkeypatch.setattr(ir_store, "get_latest_snapshot",
                         lambda sid, t: state["ir2"] if t == "IR2" else None)
-    monkeypatch.setattr(ir_store, "save_snapshot",
-                        lambda sid, t, c, created_by: state["saved"].append((t, c)) or 2)
-    monkeypatch.setattr(ir_store, "mark_invalidated",
-                        lambda sid, types: state["invalidated"].extend(types) or types)
-
-    monkeypatch.setattr(param_update_store, "current_depth", lambda sid: state["depth"])
-    monkeypatch.setattr(param_update_store, "record",
-                        lambda *a, **k: {"id": "u-1"})
-
-    class _A4:
-        @staticmethod
-        def delay(sid):
-            state["dispatched"].append(("a4", sid))
-
-    import worker.tasks as tasks_mod
-
-    monkeypatch.setattr(tasks_mod, "a4_task", _A4)
+    def commit(sid, v2, v3, content, user, rows, superseded):
+        assert (v2, v3) == (1, 3)
+        state["saved"].append(("IR2", content))
+        state["marks"] = {"applied": [r["id"] for r in rows], "superseded": [r["id"] for r in superseded]}
+        return 2, ["IR4", "IR5"]
+    monkeypatch.setattr(cad_revision, "commit_parameters", commit)
     return state

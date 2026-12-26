@@ -25,6 +25,10 @@ function useGltf(sid: string, version?: number) {
   const failCount = useRef(0)
 
   useEffect(() => {
+    setScene(null)
+    setState('idle')
+    setDetail('')
+    failCount.current = 0
     if (!version) return
     let stopped = false
     let model: Group | undefined
@@ -41,7 +45,9 @@ function useGltf(sid: string, version?: number) {
 
     async function poll() {
       try {
-        const resp = await http.get(`/cad/sessions/${sid}/gltf`, { responseType: 'arraybuffer', timeout: 20_000 })
+        const resp = await http.get(`/cad/sessions/${sid}/gltf`, {
+          params: { expected_version: version }, responseType: 'arraybuffer', timeout: 20_000,
+        })
         if (stopped) return
         if (resp.headers['x-ir-version'] && Number(resp.headers['x-ir-version']) !== version) {
           setDetail('模型版本已变化，请刷新核对最新版本。')
@@ -70,7 +76,7 @@ function useGltf(sid: string, version?: number) {
           setState('no-ir3')
           return
         }
-        if (status === 503) {
+        if (status === 409 || status === 503) {
           setState('failed')
           setDetail(respDetail ?? '')
           return
@@ -87,7 +93,7 @@ function useGltf(sid: string, version?: number) {
     }
 
     // 首次先触发转换（幂等：已缓存直接 ready）
-    void http.post('/cad/sessions/' + sid + '/gltf/convert').then(() => {
+    void http.post('/cad/sessions/' + sid + '/gltf/convert', null, { params: { expected_version: version } }).then(() => {
       if (!stopped) void poll()
     }).catch(e => {
       if (!stopped) { setDetail(errText(e)); setState('failed') }

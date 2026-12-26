@@ -1,5 +1,5 @@
 # Sonar-CAD v2 数据底座（T0.2）
-# 服务清单：PostgreSQL 17(pgvector) / Neo4j 5 / MinIO / Redis 7.2 / RabbitMQ（ADR-020 容器精简：Milvus 三件套并入 pgvector、nginx 移除）
+# 服务清单：PostgreSQL 17(pgvector) / Neo4j 5 / MinIO / RabbitMQ，可选 Redis 7.2（cache）
 #
 # 使用方式（在仓库根目录执行）：
 #   docker compose -f deploy/docker-compose.yml --env-file .env up -d
@@ -21,6 +21,10 @@ name: sonarcad
 networks:
   sonar-net:
     driver: bridge
+
+secrets:
+  sonar_internal_token:
+    environment: SONAR_INTERNAL_TOKEN
 
 volumes:
   pg-data:
@@ -116,8 +120,9 @@ services:
     networks: [sonar-net]
     restart: unless-stopped
 
-  # ---------- 缓存 / 任务状态 / WS 频道 ----------
+  # ---------- 可选缓存与 Celery 结果存储 ----------
   redis:
+    profiles: ["cache"]
     image: ${DOCKER_MIRROR:-}redis:7.2-alpine
     container_name: sonar-redis
     command: redis-server --requirepass ${REDIS_PASSWORD:?请在 .env 中设置} --appendonly yes
@@ -159,41 +164,30 @@ services:
     networks: [sonar-net]
     restart: unless-stopped
 
-  # ================= 应用层（T9.5，PHASE-009） =================
-  # 默认 `docker compose up` 仍只起数据底座（开发模式 scripts/start-all 不受影响）；
-  # 全栈：`cd deploy && docker compose --profile app up -d --build`
-  # 监控（T10.1c，PHASE-010）：与 app 配套 `--profile monitoring up -d`
-  # 压测 mock LLM（T10.2）：`--profile loadtest up -d mock-llm`
-  # 干净克隆验收清单见 docs/phase/phase-9-稳定性与核心承诺补强.md §2.5
-
-  gateway:
-    image: sonarcad-java:0.3.0
+  # 默认只启动数据服务。仓库根目录设置 JWT_SECRET 和独立的 SONAR_INTERNAL_TOKEN 后运行
+  # docker compose -f deploy/docker-compose.yml --env-file .env --profile app up -d --build
+  # 可叠加 --profile pdf（Gotenberg）、--profile monitoring 或 --profile loadtest。
+  # 单 Java 应用在 Flyway 迁移成功后开放 HTTP、WebSocket 与 Python 回调。
+  app:
+    image: sonarcad-app:0.4.0
     build: { context: .., dockerfile: deploy/docker/java.Dockerfile }
-    container_name: sonarcad-gateway
+    container_name: sonarcad-app
     profiles: ["app"]
     restart: unless-stopped
-    environment: &java-common-env
-      SERVICE_JAR: gateway
+    environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-sonarcad}
       POSTGRES_USER: ${POSTGRES_USER:-sonarcad}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      JWT_SECRET: ${JWT_SECRET}
+      JWT_SECRET: ${JWT_SECRET:-}
+      SONAR_INTERNAL_TOKEN: ${SONAR_INTERNAL_TOKEN:-}
+      SONARCAD_WS_ORIGINS: "${SONARCAD_WS_ORIGINS:-http://localhost:[*],http://127.0.0.1:[*]}"
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_AMQP_PORT: "5672"
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-sonarcad}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
-      AUTH_HOST: auth
-      WORKFLOW_HOST: workflow
-      BIZ_HOST: biz
-      PY_ENGINE_HOST: py-api
       PY_ENGINE_BASE_URL: http://py-api:8090
-      NOTIFY_BASE_URL: http://notify:8084
-      NOTIFY_HOST: notify
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
-      REDIS_PASSWORD: ${REDIS_PASSWORD}
       # T10.2 校准回调（PHASE-009 保守值无压测依据；.env 可覆盖，缺省=压测校准值）
       RL_AUTH_REPLENISH: ${RL_AUTH_REPLENISH:-10}
       RL_AUTH_BURST: ${RL_AUTH_BURST:-30}
@@ -202,86 +196,20 @@ services:
       RL_PY_REPLENISH: ${RL_PY_REPLENISH:-100}
       RL_PY_BURST: ${RL_PY_BURST:-300}
     ports:
-      - "${GATEWAY_PORT:-8080}:8080"
-    depends_on:
-      auth: { condition: service_started }
-      workflow: { condition: service_started }
-      biz: { condition: service_started }
-      py-api: { condition: service_started }
-    healthcheck:
-      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/8080"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 40s
-    networks: [sonar-net]
-
-  auth:
-    image: sonarcad-java:0.3.0
-    container_name: sonarcad-auth
-    profiles: ["app"]
-    restart: unless-stopped
-    environment:
-      <<: *java-common-env
-      SERVICE_JAR: auth
-    depends_on:
-      postgres: { condition: service_healthy }
-    healthcheck:
-      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/8081"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-    networks: [sonar-net]
-
-  workflow:
-    image: sonarcad-java:0.3.0
-    container_name: sonarcad-workflow
-    profiles: ["app"]
-    restart: unless-stopped
-    environment:
-      <<: *java-common-env
-      SERVICE_JAR: workflow
+      - "127.0.0.1:${SONAR_APP_PORT:-${GATEWAY_PORT:-8080}}:8080"
     depends_on:
       postgres: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
     healthcheck:
-      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/8082"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-    networks: [sonar-net]
-
-  biz:
-    image: sonarcad-java:0.3.0
-    container_name: sonarcad-biz
-    profiles: ["app"]
-    restart: unless-stopped
-    environment:
-      <<: *java-common-env
-      SERVICE_JAR: biz
-    depends_on:
-      postgres: { condition: service_healthy }
-    # Flyway 迁移在 biz 启动时执行（V1–V12 + seed_rbac 的 admin/admin123）
-    healthcheck:
-      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/8083"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 30s
-    networks: [sonar-net]
-
-  notify:
-    image: sonarcad-java:0.3.0
-    container_name: sonarcad-notify
-    profiles: ["app"]
-    restart: unless-stopped
-    environment:
-      <<: *java-common-env
-      SERVICE_JAR: notify
-    healthcheck:
-      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/8084"]
+      test:
+        - CMD
+        - bash
+        - -ec
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/8080
+          printf 'GET /actuator/health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3
+          read -r _ status _ <&3
+          test "$$status" = 200
       interval: 15s
       timeout: 5s
       retries: 10
@@ -295,17 +223,21 @@ services:
     profiles: ["app"]
     restart: unless-stopped
     environment: &py-common-env
+      # Container mode requires an isolated runtime with a preloaded CadQuery image.
+      SONAR_CAD_SANDBOX: ${SONAR_CAD_SANDBOX:-trusted-local}
+      SONAR_CAD_IMAGE: ${SONAR_CAD_IMAGE:-}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sonarcad}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-sonarcad}
       CELERY_BROKER_URL: amqp://${RABBITMQ_DEFAULT_USER:-sonarcad}:${RABBITMQ_DEFAULT_PASS}@rabbitmq:5672//
+      SONAR_LITE: "${SONAR_LITE:-1}"
       CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD}@redis:6379/0
-      WORKFLOW_BASE_URL: http://workflow:8082
-      NOTIFY_BASE_URL: http://notify:8084
+      WORKFLOW_BASE_URL: http://app:8080
+      NOTIFY_BASE_URL: http://app:8080
+      SONAR_INTERNAL_TOKEN: ${SONAR_INTERNAL_TOKEN:-}
       NEO4J_URI: bolt://neo4j:7687
       NEO4J_AUTH: ${NEO4J_AUTH}
       MINIO_ENDPOINT: minio:9000
-      # presigned URL 交付宿主（插件/e2e）时的公开替换端点（19000=宿主映射端口）
-      MINIO_PRESIGN_PUBLIC_ENDPOINT: ${MINIO_PRESIGN_PUBLIC_ENDPOINT:-http://localhost:19000}
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_PRESIGN_PUBLIC_ENDPOINT: ${MINIO_PRESIGN_PUBLIC_ENDPOINT:-http://localhost:${MINIO_API_PORT:-9000}}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-sonarcad}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
@@ -314,14 +246,14 @@ services:
       SONAR_CONTEXT_TOKENS: ${SONAR_CONTEXT_TOKENS:-32768}
       SONAR_TOKENIZER_JSON: ${SONAR_TOKENIZER_JSON:-}
       # T13.5 PDF 导出：gotenberg（LibreOffice docx→PDF）转换端点
-      DOCGEN_PDF_ENDPOINT: ${DOCGEN_PDF_ENDPOINT:-http://gotenberg:3000}
+      DOCGEN_PDF_ENDPOINT: ${DOCGEN_PDF_ENDPOINT-http://gotenberg:3000}
     ports:
-      - "${PYAPI_PORT:-8090}:8090"
+      - "127.0.0.1:${PYAPI_PORT:-8090}:8090"
     depends_on:
+      app: { condition: service_healthy }
       postgres: { condition: service_healthy }
-      redis: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
-    # healthz 503（事件循环心跳滞后）→ Docker restart（T9.1 探针联动）
+    # 与 Java 的健康检查分别判断，避免前端在计算服务未就绪时开放。
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/healthz', timeout=5)"]
       interval: 20s
@@ -339,8 +271,8 @@ services:
     environment:
       <<: *py-common-env
     depends_on:
+      app: { condition: service_healthy }
       postgres: { condition: service_healthy }
-      redis: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
     healthcheck:
       test: ["CMD-SHELL", "timeout 15 python -m celery -A worker.celery_app inspect ping 2>/dev/null | grep -q pong || exit 1"]
@@ -360,8 +292,9 @@ services:
       # 全栈容器模式前端即入口（ADR-020：底座入口 nginx 已移除）
       - "${FRONTEND_PORT:-3000}:80"
     depends_on:
-      gateway: { condition: service_started }
-      notify: { condition: service_started }
+      app: { condition: service_healthy }
+      py-api: { condition: service_healthy }
+      py-worker: { condition: service_started }
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1/healthz || exit 1"]
       interval: 15s
@@ -397,6 +330,8 @@ services:
     restart: unless-stopped
     volumes:
       - ./alertmanager:/etc/alertmanager:ro
+    secrets:
+      - sonar_internal_token
     ports:
       - "${ALERTMANAGER_PORT:-9093}:9093"
     healthcheck:
@@ -484,7 +419,7 @@ services:
   gotenberg:
     image: ${DOCKER_MIRROR:-}gotenberg/gotenberg:8.15
     container_name: sonarcad-gotenberg
-    profiles: ["app"]
+    profiles: ["pdf"]
     restart: unless-stopped
     # 禁用非 LibreOffice 路由（webhook/chromium 等），最小攻击面
     command: ["gotenberg", "--api-enable-basic-auth=false", "--api-timeout=120s"]

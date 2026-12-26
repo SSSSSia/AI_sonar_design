@@ -24,20 +24,24 @@ export function MemoryReview({ items, onResolve }: {
     description={items.map(item => {
       const c = item.current, old = quantity(item.value, item.unit)
       const scope = item.scope_check
-      const canPrefill = item.status === 'suggest' && scope?.state === 'matched'
+      // Historical snapshots can still contain a "suggest" decision from before
+      // sound speed was restricted to an advisory comparison.
+      const soundSpeed = item.key === 'speed'
+      const canPrefill = !soundSpeed && item.status === 'suggest' && scope?.state === 'matched'
       const needsCheck = scope?.state !== 'matched' && ['suggest','pending'].includes(item.status)
       return <div key={item.id} style={{ paddingBlock: 6, overflowWrap: 'anywhere' }}>
         <Space wrap>
           <strong>{item.name}</strong>
           <span title={'来源会话 ' + item.source_session_id}>历史 {old}（方案 v{item.source_ir2_version}）</span>
           {c?.value && <span title={c.source_ref}>本次 {quantity(c.value, c.unit)}</span>}
-          <span>{needsCheck ? '仅供对照，暂不预填' : verdict[item.status]}</span>
+          <span>{needsCheck || (soundSpeed && item.status === 'suggest') ? '仅供对照，暂不预填' : verdict[item.status]}</span>
           {canPrefill && onResolve &&
             <Button size="small" onClick={() => onResolve(c?.name || item.name, old)}>预填修订</Button>}
         </Space>
         {conditionSummary(item.conditions) && <div>来源条件 · {conditionSummary(item.conditions)}</div>}
         {!scope && <div>旧记录缺少工况核对，请手动确认。</div>}
-        {scope?.state === 'matched' && <div>已记录的条件一致，仍需确认参数适用性。</div>}
+        {soundSpeed && <div>尚未同时核对介质、温度与盐度。历史声速仅供对照，请按本次工况确定。</div>}
+        {!soundSpeed && scope?.state === 'matched' && <div>已记录的条件一致，仍需确认参数适用性。</div>}
         {scope?.changed.map(k => <div key={k}>
           {labels[k]}变化 · {conditionValue(k, item.conditions?.[k])} → {conditionValue(k, scope.observed[k])}，请重新查证。
         </div>)}

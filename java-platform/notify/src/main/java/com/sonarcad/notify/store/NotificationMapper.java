@@ -22,6 +22,7 @@ public interface NotificationMapper extends BaseMapper<NotificationEntity> {
             + "INSERT INTO notifications (user_id, session_id, client_key, type, title, payload) "
             + "SELECT u.id, #{sessionId}, #{clientKey}, #{type}, #{title}, #{payload} "
             + "FROM users u WHERE u.status = 'active' "
+            + "AND (#{type}='alert' OR can_read_design(u.id,#{sessionId}::text)) "
             + "<if test='roles != null'>"
             + "AND EXISTS (SELECT 1 FROM user_roles ur JOIN roles ro ON ro.id = ur.role_id "
             + "WHERE ur.user_id = u.id AND ro.code IN "
@@ -33,15 +34,15 @@ public interface NotificationMapper extends BaseMapper<NotificationEntity> {
                      @Param("type") String type, @Param("title") String title,
                      @Param("payload") String payload, @Param("roles") List<String> roles);
 
-    @Select("SELECT * FROM notifications WHERE user_id = #{userId} "
+    @Select("SELECT * FROM notifications WHERE user_id = #{userId} AND (type='alert' OR can_read_design(user_id,session_id)) "
             + "ORDER BY created_at DESC LIMIT #{limit} OFFSET #{offset}")
     List<NotificationEntity> listForUser(@Param("userId") String userId,
                                          @Param("limit") int limit, @Param("offset") int offset);
 
-    @Select("SELECT COUNT(*) FROM notifications WHERE user_id = #{userId}")
+    @Select("SELECT COUNT(*) FROM notifications WHERE user_id = #{userId} AND (type='alert' OR can_read_design(user_id,session_id))")
     long countForUser(@Param("userId") String userId);
 
-    @Select("SELECT COUNT(*) FROM notifications WHERE user_id = #{userId} AND read_at IS NULL")
+    @Select("SELECT COUNT(*) FROM notifications WHERE user_id = #{userId} AND (type='alert' OR can_read_design(user_id,session_id)) AND read_at IS NULL")
     long countUnread(@Param("userId") String userId);
 
     @Update("UPDATE notifications SET read_at = now() WHERE id = #{id} AND user_id = #{userId} AND read_at IS NULL")
@@ -53,9 +54,9 @@ public interface NotificationMapper extends BaseMapper<NotificationEntity> {
     @Delete("DELETE FROM notifications WHERE id = #{id} AND user_id = #{userId}")
     int deleteForUser(@Param("id") String id, @Param("userId") String userId);
 
-    @Delete("DELETE FROM notifications WHERE user_id = #{userId} AND read_at IS NOT NULL")
+    @Delete("DELETE FROM notifications WHERE user_id = #{userId} AND (type='alert' OR can_read_design(user_id,session_id)) AND read_at IS NOT NULL")
     int clearRead(@Param("userId") String userId);
 
-    @Delete("DELETE FROM notifications WHERE user_id = #{userId}")
+    @Delete("DELETE FROM notifications WHERE user_id = #{userId} AND (type='alert' OR can_read_design(user_id,session_id))")
     int clearAll(@Param("userId") String userId);
 }

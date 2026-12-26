@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Any
 
-from app_config import REDIS_URL
+from app_config import REDIS_URL, SONAR_LITE
 
 logger = logging.getLogger("sonarcad.cache")
 
@@ -44,6 +44,8 @@ _counters_lock = threading.Lock()
 
 def _get_client():
     """惰性 Redis 客户端；不可用时静默旁路（60s 后才重试，避免每次调用都吃连接超时）。"""
+    if SONAR_LITE:
+        return None
     now = time.time()
     if _state["client"] is None:
         if now - _state["failed_at"] < _RECONNECT_INTERVAL_S:
@@ -196,6 +198,8 @@ def codegen_cache_key(
 
 def invalidate_kb() -> int:
     """KB 任何变更必清 cache:kb:*（返回删除键数；Redis 不可用返回 -1 如实）。"""
+    if SONAR_LITE:
+        return 0
     client = _get_client()
     if client is None:
         return -1
@@ -218,6 +222,8 @@ def invalidate_kb() -> int:
 
 def invalidate_llm() -> int:
     """供应商配置变更时清 cache:llm:call:*（reload_providers 钩子调用）。"""
+    if SONAR_LITE:
+        return 0
     client = _get_client()
     if client is None:
         return -1
@@ -248,7 +254,7 @@ def stats() -> dict[str, Any]:
     for name, c in layers.items():
         total = c["hit"] + c["miss"]
         c["hit_rate"] = round(c["hit"] / total * 100, 2) if total else None  # A-16：无数据不造假
-    return {"redis_available": client is not None, "layers": layers}
+    return {"redis_available": client is not None, "redis_enabled": not SONAR_LITE, "layers": layers}
 
 
 def reset_stats() -> None:

@@ -148,10 +148,11 @@ export function ReportTab({
   }
 
   async function decideKnowledge(decision: 'approved' | 'rejected') {
+    if (!ir5Version || submitting || pipelineStatus !== 'completed') return
     setSubmitting(true)
     try {
       const effects = await postReview(sessionId, 'knowledge', {
-        decision,
+        decision, expectedSnapshotVersion: ir5Version,
         annotations: annotations.trim() ? [annotations.trim()] : [],
         ...(decision === 'approved' && targetKbId ? { kbId: targetKbId } : {}),
       })
@@ -361,7 +362,7 @@ export function ReportTab({
                 description="可以全部跳过，也可确认归档。两种操作都不会重复写入知识。"
               />
             )}
-            {canDecide && (knowledgePending || knowledgeSkipped) && (
+            {canDecide && !!ir5Version && pipelineStatus === 'completed' && (knowledgePending || knowledgeSkipped) && (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(280px, 100%), 1fr))', gap: 12, alignItems: 'start' }}>
                 <div>
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>拟入库内容</Typography.Text>

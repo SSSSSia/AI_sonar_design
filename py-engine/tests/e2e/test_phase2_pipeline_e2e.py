@@ -189,7 +189,8 @@ def test_phase2_full_gate_loop(stack, request):
     params = ir2_v1["content"]["parameters"]
     assert all(p["trace_id"].startswith("tr-") for p in params), "IR2 四件套 trace_id 缺失"
     r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/reviews/gate1", headers=headers,
-                   json={"decision": "approved", "annotations": ["e2e gate1 通过流"]}, timeout=15)
+                   json={"decision": "approved", "expectedSnapshotVersion": ir2_v1["version"],
+                         "annotations": ["e2e gate1 通过流"]}, timeout=15)
     assert r.status_code == 200, r.text
     assert r.json()["data"]["resumed_to"] == "A3"
 
@@ -211,7 +212,8 @@ def test_phase2_full_gate_loop(stack, request):
     versions_before = {t: max((v["version"] for v in _versions(headers, sid, t)), default=0)
                        for t in ("IR2", "IR3", "IR4")}
     r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/reviews/gate2", headers=headers,
-                   json={"decision": "rejected", "annotations": ["e2e 驳回回流演练"],
+                   json={"decision": "rejected", "expectedSnapshotVersion": ir3_v1["version"],
+                         "annotations": ["e2e 驳回回流演练"],
                          "reworkStage": "A2"}, timeout=15)
     assert r.status_code == 200, r.text
     effects = r.json()["data"]
@@ -230,15 +232,20 @@ def test_phase2_full_gate_loop(stack, request):
     assert ir2_v2["version"] > ir2_v1["version"], "A2 重跑应产出 IR2 新版本"
     assert not ir2_v2["invalidated"], "新版本 IR2 不应被标记失效"
     r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/reviews/gate1", headers=headers,
-                   json={"decision": "approved", "annotations": ["e2e 回算后二次过闸"]}, timeout=15)
+                   json={"decision": "approved", "expectedSnapshotVersion": ir2_v2["version"],
+                         "annotations": ["e2e 回算后二次过闸"]}, timeout=15)
     assert r.status_code == 200, r.text
 
     # 6. 二次 gate2 → 批准 → A5 → completed
     _wait_for(headers, sid, "paused", "gate2", total_budget)
+    ir3_v2 = _ir(headers, sid, "IR3")
     ir4_v2 = _ir(headers, sid, "IR4")
+    assert ir3_v2["version"] > ir3_v1["version"]
+    assert not ir3_v2["invalidated"] and not ir4_v2["invalidated"]
     assert ir4_v2["version"] > ir4_v1["version"]
     r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/reviews/gate2", headers=headers,
-                   json={"decision": "approved", "annotations": ["e2e gate2 通过流"]}, timeout=15)
+                   json={"decision": "approved", "expectedSnapshotVersion": ir3_v2["version"],
+                         "expectedIr4Version": ir4_v2["version"], "annotations": ["e2e gate2 通过流"]}, timeout=15)
     assert r.status_code == 200, r.text
     assert r.json()["data"]["resumed_to"] == "A5"
 
@@ -256,7 +263,8 @@ def test_phase2_full_gate_loop(stack, request):
 
     # 7. 知识审阅关：批准 → py-engine 回写 Neo4j → IR5 v2 written
     r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/reviews/knowledge", headers=headers,
-                   json={"decision": "approved", "annotations": ["e2e 知识确认"]}, timeout=30)
+                   json={"decision": "approved", "expectedSnapshotVersion": ir5["version"],
+                         "annotations": ["e2e 知识确认"]}, timeout=30)
     assert r.status_code == 200, r.text
     assert r.json()["data"].get("writeback") != "failed", "Neo4j 回写失败（见 annotations）"
     ir5_v2 = _ir(headers, sid, "IR5")

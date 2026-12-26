@@ -37,6 +37,18 @@ from app_config import (
 
 logger = logging.getLogger("sonarcad.llm")
 
+_last_cloud_completion: float | None = None
+
+
+def _pace_solo_worker() -> None:
+    """Separate successful streams within the desktop solo worker, including A1 → A2."""
+    if _last_cloud_completion is None or not 0 < WORKER_INTERVAL_S <= 300:
+        return
+    wait = _last_cloud_completion + WORKER_INTERVAL_S - time.monotonic()
+    if wait > 0:
+        logger.info("8B 后台请求间隔，等待 %.1f 秒后继续", wait)
+        time.sleep(wait)
+
 
 class ProviderConfig(BaseModel):
     """一个 LLM 供应商配置。api_key 为 SecretStr——任何输出必须走 model_dump(redacted)。"""
@@ -283,9 +295,12 @@ class LlmAdapter:
 
     def _chat_single(self, provider, messages, timeout_s, cache_key, kwargs):
         """单供应商调用（含 LLM_MAX_RETRIES 重试）。成功返回 str；最终失败返回最后异常。"""
+        global _last_cloud_completion
         from storage import cache
 
         last_exc: Exception | None = None
+        if route.pinned():
+            _pace_solo_worker()
         for attempt in range(1, LLM_MAX_RETRIES + 1):
             t0 = time.perf_counter()
             try:
@@ -307,6 +322,8 @@ class LlmAdapter:
                     result = _read_stream(resp, route.CHAT_MODEL if fixed else None)
                     if fixed and provider.api_key.get_secret_value() in result:
                         raise IncompleteResponse("模型响应包含身份凭证")
+                if fixed:
+                    _last_cloud_completion = time.monotonic()
                 _observe_llm_call(provider.name, time.perf_counter() - t0, True)
                 _record_health(provider.name, True)
                 if cache_key and result:
@@ -326,6 +343,16 @@ class LlmAdapter:
                 if attempt < LLM_MAX_RETRIES and _should_backoff(exc):
                     delay = min(LLM_BACKOFF_BASE_S * (2 ** (attempt - 1)) + random.uniform(0, LLM_BACKOFF_BASE_S * 0.2),
                                 LLM_BACKOFF_MAX_S)
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                        wait = _retry_after(exc.response)
+                        if wait is not None and wait > LLM_BACKOFF_MAX_S:
+                            logger.info("限流等待时间超出重试预算，停止本轮调用（provider=%s）", provider.name)
+                            break
+                        # Prefer a supplied retry window. On the 8B route without
+                        # a hint, avoid sending every retry within a single minute.
+                        if wait is None and fixed:
+                            wait = min(LLM_BACKOFF_MAX_S, SILICONFLOW_COOLDOWN_S)
+                        delay = max(delay, wait or 0)
                     logger.info("LLM 退避 %.1fs 后重试（provider=%s）", delay, provider.name)
                     time.sleep(delay)
                     continue
@@ -344,6 +371,22 @@ def _observe_llm_call(provider_name: str, duration_s: float, ok: bool) -> None:
         observe_llm(provider_name, duration_s, ok)
     except Exception:
         pass  # 指标故障不影响调用主链路
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    from email.utils import parsedate_to_datetime
+    value = response.headers.get("retry-after", "").strip()
+    if not value:
+        return None
+    try:
+        if value.isascii() and value.isdigit():
+            return float(value)
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(0.0, date.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return None
 
 
 def _should_backoff(exc: Exception) -> bool:
@@ -377,6 +420,8 @@ def _env_float(name: str, default: str) -> float:
 
 
 LLM_BACKOFF_BASE_S = _env_float("LLM_BACKOFF_BASE_S", "2")
-LLM_BACKOFF_MAX_S = _env_float("LLM_BACKOFF_MAX_S", "30")
+LLM_BACKOFF_MAX_S = _env_float("LLM_BACKOFF_MAX_S", "75" if route.pinned() else "30")
+SILICONFLOW_COOLDOWN_S = _env_float("SILICONFLOW_COOLDOWN_S", "65")
+WORKER_INTERVAL_S = _env_float("SILICONFLOW_WORKER_INTERVAL_S", "0")
 
 llm_adapter = LlmAdapter()

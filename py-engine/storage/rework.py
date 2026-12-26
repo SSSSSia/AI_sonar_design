@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ir_contract import SCHEMA_VERSION
@@ -29,11 +29,12 @@ def _id(value: Any) -> str:
     return str(value or "").lower().replace("-", "")
 
 
-@dataclass(frozen=True)
+@dataclass
 class Rework:
     sid: str
     stage: str
     review_id: str
+    input_id: str | None = field(default=None, init=False)
 
     @property
     def output_type(self):
@@ -63,6 +64,9 @@ class Rework:
         data = cur.fetchone()
         if not data or _id(data[0]) != _id(payload.get("input_snapshot_id")):
             raise Superseded
+        if self.input_id is not None and self.input_id != data[0]:
+            raise Superseded
+        self.input_id = data[0]
         return data[1], review_text(payload)
 
     def save(self, content: dict) -> int:
@@ -84,6 +88,11 @@ class Rework:
             return True
         except Superseded:
             return False
+
+    def fail(self) -> bool:
+        if not self.current():
+            raise Superseded
+        return True
 
 
 @contextmanager

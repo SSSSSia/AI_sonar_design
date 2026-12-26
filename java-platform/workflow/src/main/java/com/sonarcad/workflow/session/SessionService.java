@@ -59,6 +59,7 @@ public class SessionService {
      * attachments 非空时写入 IR0（T18.5，ADR-017：参考图片 MinIO 引用，A1 经 VLM 预读；
      * 引用已在控制器校验白名单桶——这里只透传）。
      */
+    @Transactional
     public DesignSessionEntity create(String projectId, String title, String requirement,
                                       java.util.List<String> kbIds,
                                       java.util.List<AttachmentRef> attachments, String createdBy) {
@@ -314,6 +315,24 @@ public class SessionService {
         }
     }
 
+    @Transactional
+    public DesignSessionEntity failStage(String id, String stage, String inputId) {
+        if (stage == null || !stage.matches("A[1-5]") || inputId == null || inputId.isBlank())
+            throw stale("失败事件缺少阶段与输入版本");
+        mapper.lockForDecision(id);
+        DesignSessionEntity session = get(id);
+        int n = stage.charAt(1) - '0';
+        var heads = irSnapshotMapper.latestHeads(id);
+        if (!stage.equals(session.getCurrentStage()) || !"running".equals(session.getPipelineStatus())
+                || heads.stream().noneMatch(row -> ("IR"+(n-1)).equals(row.getIrType())
+                    && row.getInvalidatedAt()==null && inputId.replace("-", "").equalsIgnoreCase(row.getId().replace("-", "")))
+                || heads.stream().anyMatch(row -> ("IR"+n).equals(row.getIrType()) && row.getInvalidatedAt()==null)) {
+            throw stale("该任务已被替换或已产出结果");
+        }
+        return fireEvent(id, PipelineEvent.FAIL);
+    }
+
+    @Transactional
     public DesignSessionEntity fireEvent(String id, PipelineEvent event) {
         DesignSessionEntity s = get(id);
 
@@ -321,13 +340,13 @@ public class SessionService {
         if (event == PipelineEvent.STAGE_DONE) {
             throw stale("请随完成事件提供产出阶段和版本");
         }
-        if (event == PipelineEvent.RESUME && atDesignGate(s)) {
-            throw stale("请通过审阅操作继续，不能直接恢复审阅关");
+        if ((event == PipelineEvent.RESUME || event == PipelineEvent.PAUSE) && managedPause(s)) {
+            throw stale("建模、复验与审阅由流程管理，请使用当前阶段的操作");
         }
 
         // RETRY（阶段 5 验收反馈）：失败会话按 current_stage 重派；转移前先校验阶段可派发，
         // 避免"先转 running 再发现派不了"的脏状态。
-        if (event == PipelineEvent.RETRY) {
+        if (event == PipelineEvent.RETRY || event == PipelineEvent.RESUME) {
             String stage = s.getCurrentStage() == null ? "" : s.getCurrentStage();
             if (!stage.matches("A[1-5]")) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT,
@@ -357,18 +376,18 @@ public class SessionService {
         if (event == PipelineEvent.START) {
             s.setCurrentStage("A1");
             taskPublisher.publishA1Task(id);
-            notifyClient.publish(id, NotifyMessages.taskProgress("A1", "running",
-                    NotifyMessages.stageProgress("A1"), "A1 需求解析已派发"));
+            afterCommit(() -> notifyClient.publish(id, NotifyMessages.taskProgress("A1", "running",
+                    NotifyMessages.stageProgress("A1"), "需求解析已排队")));
         } else if (event == PipelineEvent.COMPLETE || event == PipelineEvent.FAIL) {
             String stage = s.getCurrentStage() == null ? "A5" : s.getCurrentStage();
-            notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(stage),
+            afterCommit(() -> notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(stage),
                     event == PipelineEvent.COMPLETE ? "completed" : "failed",
-                    event == PipelineEvent.COMPLETE ? 100 : NotifyMessages.stageProgress(stage), null));
+                    event == PipelineEvent.COMPLETE ? 100 : NotifyMessages.stageProgress(stage), null)));
         } else if (event == PipelineEvent.PAUSE) {
             String stage = s.getCurrentStage() == null ? "A1" : s.getCurrentStage();
-            notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(stage),
-                    "paused", NotifyMessages.stageProgress(stage), "已手动暂停"));
-        } else if (event == PipelineEvent.RETRY) {
+            afterCommit(() -> notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(stage),
+                    "paused", NotifyMessages.stageProgress(stage), "已手动暂停")));
+        } else if (event == PipelineEvent.RETRY || event == PipelineEvent.RESUME) {
             String stage = s.getCurrentStage();
             int n = stage.charAt(1) - '0';
             String reviewId = n <= 3 ? mapper.pendingRework(id, stage, "IR" + (n - 1), "IR" + n) : null;
@@ -382,32 +401,40 @@ public class SessionService {
                 case "A5" -> taskPublisher.publishA5Task(id);
                 default -> throw new IllegalStateException("未知重试阶段: " + stage);
             }
-            notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(stage), "running",
-                    NotifyMessages.stageProgress(stage), "失败重试：重新派发 " + stage));
+            afterCommit(() -> notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(stage), "running",
+                    NotifyMessages.stageProgress(stage), "任务已重新排队 " + stage)));
         }
         s.setPipelineStatus(target.name());
         return s;
     }
 
-    private static boolean atDesignGate(DesignSessionEntity s) {
-        return "gate1".equals(s.getCurrentStage()) || "gate2".equals(s.getCurrentStage());
+    private static boolean managedPause(DesignSessionEntity s) {
+        String stage = s.getCurrentStage();
+        return "gate1".equals(stage) || "gate2".equals(stage) || "A3".equals(stage) || "A4".equals(stage);
     }
 
     public Map<String, Object> allowedEvents(String id) {
         var s = get(id);
-        return Map.of("events", atDesignGate(s) ? java.util.Set.of() : PipelineTransitions.allowedEvents(
+        var events = new java.util.HashSet<>(PipelineTransitions.allowedEvents(
                 PipelineStatus.valueOf(s.getPipelineStatus())));
+        events.remove(PipelineEvent.COMPLETE);
+        events.remove(PipelineEvent.FAIL);
+        if (managedPause(s)) {
+            events.remove(PipelineEvent.RESUME);
+            events.remove(PipelineEvent.PAUSE);
+        }
+        return Map.of("events", events);
     }
 
     /**
      * 正常 Worker 回调与人工对账共用。先锁会话，后读最新快照，锁序与审阅/修订一致。
      * 仅确认当前已完成阶段，A2/A4 不派发后续任务，必须停在相应审阅关。
-     * RabbitMQ 和数据库没有共同事务，网络中断造成的投递结果不明仍需运维核查。
+     * 状态变更、待投递记录共用一次数据库提交。
      */
     @Transactional
     public DesignSessionEntity finishStage(String id, String stage, Integer version, boolean recovery) {
-        if (stage == null || !stage.matches("A[1-4]") || version == null || version < 1) {
-            throw stale("请提供产出阶段 A1–A4 和有效快照版本");
+        if (stage == null || !stage.matches("A[1-5]") || version == null || version < 1) {
+            throw stale("请提供产出阶段 A1–A5 和有效快照版本");
         }
         mapper.lockForDecision(id);
         DesignSessionEntity s = get(id);
@@ -416,13 +443,15 @@ public class SessionService {
             case "A1" -> "A2";
             case "A2" -> "gate1";
             case "A3" -> "A4";
-            default -> "gate2";
+            case "A4" -> "gate2";
+            default -> "A5";
         };
         boolean gate = next.startsWith("gate");
         boolean sameStage = stage.equals(s.getCurrentStage());
-        boolean repeat = !recovery && next.equals(s.getCurrentStage());
+        boolean repeat = !recovery && !sameStage && next.equals(s.getCurrentStage());
         boolean paused = "paused".equals(status);
-        if ((!sameStage && !repeat) || (!"running".equals(status) && !paused)) {
+        boolean done = "A5".equals(stage) && sameStage && "completed".equals(status);
+        if ((!sameStage && !repeat) || (!"running".equals(status) && !paused && !done)) {
             throw stale("会话已切换阶段或停止，请刷新");
         }
 
@@ -442,6 +471,14 @@ public class SessionService {
         }
         checkInput(heads.get("IR" + (n - 1)), output);
         if (n == 4) checkInput(heads.get("IR2"), output);
+        if (n == 5) {
+            for (int i=1; i<=3; i++) checkInput(heads.get("IR" + i),output);
+            if (!irSnapshotMapper.approvedDelivery(id,heads.get("IR2").getId(),heads.get("IR3").getId(),heads.get("IR4").getId()))
+                throw stale("知识候选与批准版本不一致");
+            if (done) return s;
+            if (paused) throw stale("会话已暂停，请先恢复");
+            return fireEvent(id, PipelineEvent.COMPLETE);
+        }
         if (paused) {
             // 微调正向联动在 paused 下由已修订 IR2 派发 A3，再复验、重挂 gate2。
             // 其他暂停只允许回到审阅关，不允许人工暂停后继续执行新任务。
@@ -466,7 +503,7 @@ public class SessionService {
         s.setPipelineStatus(patch.getPipelineStatus());
         if (n == 1) taskPublisher.publishA2Task(id);
         if (n == 3) taskPublisher.publishA4Task(id);
-        // mq 同步抛错会回滚阶段更新。仅在提交后推送进度，避免客户端读到旧版本。
+        // 仅在待发任务与阶段更新一起提交后通知。
         String reviewed = n == 2 ? "IR2" : "IR3";
         afterCommit(() -> {
             notifyClient.publish(id, NotifyMessages.taskProgress(NotifyMessages.contractStage(next),
@@ -512,8 +549,8 @@ public class SessionService {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "审阅关恢复失败：会话不在 paused 状态（可能已被并发裁决）");
         }
-        notifyClient.publish(id, NotifyMessages.taskProgress(nextStage, "running",
-                NotifyMessages.stageProgress(nextStage), null));
+        afterCommit(() -> notifyClient.publish(id, NotifyMessages.taskProgress(nextStage, "running",
+                NotifyMessages.stageProgress(nextStage), null)));
     }
 
 }

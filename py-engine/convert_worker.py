@@ -5,15 +5,16 @@
 后台线程内执行——长转换把 GIL 占住，API 连 GET /gltf 轮询都响应不了，前端 30s
 超时（2026-09-20 实机复现）。改为本模块独立子进程执行，API 进程只读状态：
 
-  cad-previews/{sid}/{version}.glb     成功产物（存在即 ready）
-  cad-previews/{sid}/{version}.status  状态标记 {"state","detail","ts"}，成功后删除
+  cad-previews/{sid}/{version}-{fingerprint}.glb     成功产物（存在即 ready）
+  cad-previews/{sid}/{version}-{fingerprint}.status  状态标记 {"state","detail","ts"}，成功后删除
 
-用法：python convert_worker.py <sid> <version> <bucket> <object_key>
+用法：python convert_worker.py <sid> <version> <bucket> <object_key> <sha256 或空字符串>
 退出码：0 成功 / 1 失败（失败原因同时写入状态标记，A-16 如实透出）。
 """
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -29,11 +30,18 @@ PREVIEW_BUCKET = "cad-previews"
 STALE_SECONDS = 1800  # converting 超 30 分钟无产出 → 判进程中断（实测 31MB GLB 级模型约 10.5 分钟，留足余量）
 
 
-def status_key(sid: str, version: int) -> str:
+def preview_version(version: int, step: dict) -> str:
+    """隔离旧版无指纹缓存。旧 STEP 无哈希时，按不可变快照内的对象引用隔离。"""
+    stamp = json.dumps([step["bucket"], step["object_key"], step.get("sha256")],
+                       separators=(",", ":"), ensure_ascii=False)
+    return f"{version}-{hashlib.sha256(stamp.encode()).hexdigest()}"
+
+
+def status_key(sid: str, version: int | str) -> str:
     return f"{sid}/{version}.status"
 
 
-def glb_key(sid: str, version: int) -> str:
+def glb_key(sid: str, version: int | str) -> str:
     return f"{sid}/{version}.glb"
 
 
@@ -45,12 +53,12 @@ def is_stale(status: dict[str, Any] | None, now: float) -> bool:
     return not isinstance(ts, (int, float)) or (now - float(ts)) > STALE_SECONDS
 
 
-def _ensure_bucket(cli) -> None:
+def ensure_bucket(cli) -> None:
     if not cli.bucket_exists(PREVIEW_BUCKET):
         cli.make_bucket(PREVIEW_BUCKET)
 
 
-def write_status(cli, sid: str, version: int, payload: dict[str, Any]) -> None:
+def write_status(cli, sid: str, version: int | str, payload: dict[str, Any]) -> None:
     body = json.dumps({**payload, "ts": time.time()}, ensure_ascii=False).encode("utf-8")
     cli.put_object(PREVIEW_BUCKET, status_key(sid, version), io.BytesIO(body), length=len(body),
                    content_type="application/json")
@@ -61,11 +69,14 @@ def convert_to_glb(step_bytes: bytes) -> bytes:
     import cadquery as cq
     import trimesh
 
-    tmp = os.path.join(tempfile.gettempdir(), f"cad_preview_{int(time.time() * 1000)}.step")
-    with open(tmp, "wb") as f:
+    with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as f:
         f.write(step_bytes)
+        tmp = f.name
     try:
-        shape = cq.importers.importStep(tmp).val()
+        shapes = cq.importers.importStep(tmp).vals()
+        if not shapes:
+            raise ValueError("STEP 文件没有可预览的实体")
+        shape = shapes[0] if len(shapes) == 1 else cq.Compound.makeCompound(shapes)
         bb = shape.BoundingBox()
         diag = ((bb.xlen**2 + bb.ylen**2 + bb.zlen**2) ** 0.5) or 1000.0
         tol = max(1.0, diag * 0.0003)
@@ -84,14 +95,17 @@ def convert_to_glb(step_bytes: bytes) -> bytes:
 
 
 def main(argv: list[str]) -> int:
-    sid, version, bucket, key = argv[1], int(argv[2]), argv[3], argv[4]
-    from storage.object_store import _get_client
+    sid, number, bucket, key, digest = argv[1:6]
+    version = preview_version(int(number), {"bucket": bucket, "object_key": key, "sha256": digest or None})
+    from storage.object_store import _get_client, download_bytes
 
     cli = _get_client()
-    _ensure_bucket(cli)
+    ensure_bucket(cli)
     write_status(cli, sid, version, {"state": "converting", "detail": ""})
     try:
-        step_bytes = cli.get_object(bucket, key).read()
+        step_bytes = download_bytes(bucket, key)
+        if digest and hashlib.sha256(step_bytes).hexdigest() != digest.lower():
+            raise ValueError("STEP 与当前版本的文件校验值不一致，请重新核对模型")
         glb = convert_to_glb(step_bytes)
         cli.put_object(PREVIEW_BUCKET, glb_key(sid, version), io.BytesIO(glb), length=len(glb),
                        content_type="model/gltf-binary")

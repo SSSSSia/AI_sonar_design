@@ -40,7 +40,7 @@ public class TraceController {
     }
 
     @GetMapping("/{traceId}")
-    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer')")
+    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer') and @sessionAccess.canReadTrace(authentication,#p0)")
     public ApiResponse<Map<String, Object>> trace(@PathVariable String traceId) {
         // 排序按时间序（step_no 是各写入方内部的序号，跨 actor 会碰撞；
         // 各阶段落库相差分钟级，created_at 即真实链路顺序，step_no 作同批内稳定序）

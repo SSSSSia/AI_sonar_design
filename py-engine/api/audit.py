@@ -25,6 +25,7 @@ _RULES: list[tuple[str, re.Pattern[str], str, str | None, str | None]] = [
     # KB 文档域
     ("POST", re.compile(r"^/api/v1/kb/documents$"), "kb.upload", "kb_document", None),
     ("DELETE", re.compile(r"^/api/v1/kb/documents/(?P<rid>[^/]+)$"), "kb.delete_document", "kb_document", "rid"),
+    ("POST", re.compile(r"^/api/v1/kb/document-cleanups/(?P<rid>[^/]+)/retry$"), "kb.retry_cleanup", "kb_document", "rid"),
     ("POST", re.compile(r"^/api/v1/kb/documents/(?P<rid>[^/]+)/chunk$"), "kb.chunk", "kb_document", "rid"),
     ("POST", re.compile(r"^/api/v1/kb/documents/(?P<rid>[^/]+)/extract$"), "kb.extract", "kb_document", "rid"),
     ("PATCH", re.compile(r"^/api/v1/kb/extractions/(?P<rid>[^/]+)$"), "kb.extraction_decide", "kb_extraction", "rid"),

@@ -77,11 +77,11 @@ def run(skip_extract: bool = False) -> dict:
     # ① 建档 + MinIO 原件
     doc = kb_store.create_document(
         filename=path.name, fmt="txt", size_bytes=len(data),
-        bucket=app_config.BUCKET_KB_DOCS, object_key=f"first-sample/{path.name}",
+        bucket=app_config.BUCKET_KB_DOCS, object_key=f"{kb_store.new_doc_id()}/{path.name}",
         uploaded_by="first-sample",
     )
     doc_id = doc["doc_id"]
-    upload_bytes(data, app_config.BUCKET_KB_DOCS, f"{doc_id}/{path.name}", "text/plain")
+    upload_bytes(data, app_config.BUCKET_KB_DOCS, doc["object_key"], "text/plain")
 
     # ② 解析 + 分块
     parsed = parse_document(path.name, data)

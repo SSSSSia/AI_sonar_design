@@ -14,14 +14,14 @@ def _env(key: str, default: str = "") -> str:
 
 # ---- 消息队列 / 结果后端（D-06）----
 CELERY_BROKER_URL = _env("CELERY_BROKER_URL", "amqp://guest:guest@localhost:5672//")
-CELERY_RESULT_BACKEND = _env("CELERY_RESULT_BACKEND", "redis://localhost:6379/0")
+SONAR_LITE = _env("SONAR_LITE") == "1"
 
 # ---- 平台层回调（worker → workflow 状态推进）----
-WORKFLOW_BASE_URL = _env("WORKFLOW_BASE_URL", "http://localhost:8082")
+WORKFLOW_BASE_URL = _env("WORKFLOW_BASE_URL", "http://127.0.0.1:8080")
 # ---- WS 推送（T4.1，worker → notify；失败仅记日志）----
-NOTIFY_BASE_URL = _env("NOTIFY_BASE_URL", "http://localhost:8084")
-# 服务间身份：workflow 的 TrustedHeaderAuthFilter 按信任头还原（仅限内网直连）
-SERVICE_AUTH_HEADERS = {"X-User-Id": "py-engine-worker", "X-User-Roles": "admin"}
+NOTIFY_BASE_URL = _env("NOTIFY_BASE_URL", "http://127.0.0.1:8080")
+# Only the unified Java backend can issue the worker identity after checking this credential.
+SERVICE_AUTH_HEADERS = {"X-Internal-Token": _env("SONAR_INTERNAL_TOKEN")}
 
 # ---- 业务库（LLM 供应商热切换配置，D-12）----
 DATABASE_URL = _env(
@@ -30,6 +30,19 @@ DATABASE_URL = _env(
     f"{_env('POSTGRES_USER', 'sonarcad')}:{_env('POSTGRES_PASSWORD', '')}"
     f"@{_env('POSTGRES_HOST', 'localhost')}:{_env('POSTGRES_PORT', '5432')}"
     f"/{_env('POSTGRES_DB', 'sonarcad')}",
+)
+
+
+def _postgres_result_backend(url: str) -> str:
+    scheme, _, rest = url.partition("://")
+    if scheme not in {"postgresql", "postgresql+psycopg"} or not rest:
+        raise ValueError("SONAR_LITE=1 要求使用 PostgreSQL DATABASE_URL")
+    return "db+postgresql+psycopg://" + rest
+
+
+CELERY_RESULT_BACKEND = (
+    _postgres_result_backend(DATABASE_URL) if SONAR_LITE
+    else _env("CELERY_RESULT_BACKEND", "redis://localhost:6379/0")
 )
 
 # ---- LLM 环境兜底供应商（业务库无 enabled 行时使用；私有化 vLLM 时改指向内网）----
@@ -164,7 +177,7 @@ UVICORN_TIMEOUT_KEEP_ALIVE_S = int(_env("UVICORN_TIMEOUT_KEEP_ALIVE_S", "30"))
 
 # ---- L1 多层缓存（T9.6，PHASE-009 §2.6）----
 # Redis 连接串（复用 Celery result backend 同实例）；不可用时缓存静默旁路
-REDIS_URL = _env("REDIS_URL", CELERY_RESULT_BACKEND)
+REDIS_URL = "" if SONAR_LITE else _env("REDIS_URL", CELERY_RESULT_BACKEND)
 # LLM 调用缓存开关（默认开；调试/对词时可关）
 LLM_CACHE_ENABLED = _env("LLM_CACHE_ENABLED", "1").lower() in ("1", "true", "yes")
 

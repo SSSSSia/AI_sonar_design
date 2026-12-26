@@ -146,12 +146,17 @@ def test_unsupported_format_rejected():
 def client(monkeypatch):
     from api.main import app
 
+    monkeypatch.setattr("api.audit.record_request", lambda *args: None)
     return TestClient(app)
 
 
 @pytest.fixture()
 def fake_store(monkeypatch):
     """替换 kb_store 落库与 MinIO 上传（API 行为测试不触真实存储）。"""
+    from contextlib import nullcontext
+
+    monkeypatch.setattr("storage.kb_cleanup.exclusive", lambda _: nullcontext())
+    monkeypatch.setattr("storage.kb_cleanup.retry", lambda _: {"remaining": [], "cleanup": {}})
     rows: dict = {}
 
     def fake_create(filename, fmt, size_bytes, bucket, object_key, uploaded_by):

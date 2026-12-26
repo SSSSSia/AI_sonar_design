@@ -5,7 +5,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageDeliveryMode;
-import org.springframework.amqp.core.MessagePostProcessor;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.core.TopicExchange;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
@@ -36,48 +36,31 @@ public class TaskPublisher {
     private final RabbitTemplate rabbitTemplate;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
-    public TaskPublisher(RabbitTemplate rabbitTemplate) {
+    private final TaskOutbox outbox;
+
+    public TaskPublisher(RabbitTemplate rabbitTemplate, TaskOutbox outbox) {
         this.rabbitTemplate = rabbitTemplate;
+        this.outbox = outbox;
     }
 
+    // The echo diagnostic has no workflow state.
     public void publishEchoTask(String sessionId) {
-        publish("sonarcad.echo", "task.echo", List.of(sessionId, "echo:" + sessionId), Map.of());
+        sendConfirmed(UUID.randomUUID().toString(),"sonarcad.echo","task.echo",
+                List.of(sessionId, "echo:" + sessionId), Map.of());
     }
 
-    /** A1 需求解析任务（T1.3）：参数只有 sessionId，IR 由 worker 从共享存储读取。 */
-    public void publishA1Task(String sessionId) {
-        publish("sonarcad.a1", "task.a1", List.of(sessionId), Map.of());
+    public void publishA1Task(String sid) { outbox.enqueue(sid, "A1", null); }
+    public void publishA2Task(String sid) { outbox.enqueue(sid, "A2", null); }
+    public void publishA3Task(String sid) { outbox.enqueue(sid, "A3", null); }
+    public void publishA4Task(String sid) { outbox.enqueue(sid, "A4", null); }
+    public void publishA5Task(String sid) { outbox.enqueue(sid, "A5", null); }
+    public void publishRework(String sid, String stage, String reviewId) {
+        if (!List.of("A1", "A2", "A3").contains(stage) || reviewId == null || reviewId.isBlank())
+            throw new IllegalArgumentException("返工裁决无效");
+        outbox.enqueue(sid,stage,reviewId);
     }
 
-    /** A2 方案生成任务（T1.4） */
-    public void publishA2Task(String sessionId) {
-        publish("sonarcad.a2", "task.a2", List.of(sessionId), Map.of());
-    }
-
-    /** A3 CAD 建模任务（T1.5） */
-    public void publishA3Task(String sessionId) {
-        publish("sonarcad.a3", "task.a3", List.of(sessionId), Map.of());
-    }
-
-    /** 返工绑定一次裁决。已有任务仍可只传会话 ID。 */
-    public void publishRework(String sessionId, String stage, String reviewId) {
-        if (!List.of("A1", "A2", "A3").contains(stage)) throw new IllegalArgumentException("返工阶段无效");
-        String name = stage.toLowerCase(java.util.Locale.ROOT);
-        publish("sonarcad." + name, "task." + name, List.of(sessionId), Map.of("review_id", reviewId));
-    }
-
-    /** A4 合规校验任务（T2.1） */
-    public void publishA4Task(String sessionId) {
-        publish("sonarcad.a4", "task.a4", List.of(sessionId), Map.of());
-    }
-
-    /** A5 知识沉淀任务（T2.3，链尾，完成后 worker 发 COMPLETE） */
-    public void publishA5Task(String sessionId) {
-        publish("sonarcad.a5", "task.a5", List.of(sessionId), Map.of());
-    }
-
-    public void publish(String taskName, String routingKey, List<Object> args, Map<String, Object> kwargs) {
-        String taskId = UUID.randomUUID().toString();
+    void sendConfirmed(String taskId, String taskName, String routingKey, List<Object> args, Map<String, Object> kwargs) {
         try {
             // embed 字段（callbacks/errbacks/chain/chord）按协议为 null，Map.of 不接受 null，用 HashMap
             Map<String, Object> embed = new java.util.HashMap<>();
@@ -94,10 +77,16 @@ public class TaskPublisher {
             message.getMessageProperties().setHeader("id", taskId);
             message.getMessageProperties().setHeader("lang", "py");
             message.getMessageProperties().setHeader("retries", 0);
-            rabbitTemplate.convertAndSend(EXCHANGE, routingKey, message, (MessagePostProcessor) m -> m);
+            // Attempt-specific correlation allows a delayed ack from a previous connection.
+            CorrelationData receipt = new CorrelationData();
+            message.getMessageProperties().setMessageId(taskId);
+            rabbitTemplate.send(EXCHANGE, routingKey, message, receipt);
+            var confirm = receipt.getFuture().get(8, java.util.concurrent.TimeUnit.SECONDS);
+            if (!confirm.isAck() || receipt.getReturned() != null)
+                throw new IllegalStateException("Broker 未确认路由");
             log.info("任务已投递 task={} id={} routing={}", taskName, taskId, routingKey);
         } catch (Exception e) {
-            // 投递失败如实上抛：会话保持 running 由对账/人工介入，不静默吞掉（A-16）
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             log.error("MQ 投递失败 task={} id={}", taskName, taskId, e);
             throw new IllegalStateException("MQ 投递失败: " + taskName, e);
         }

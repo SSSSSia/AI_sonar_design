@@ -14,7 +14,7 @@ import { useSessionSockets } from '../hooks/useSessionSockets'
 import { useProgressStore, useWsStatusStore, type SessionProgress } from '../stores/progressStore'
 import { useAuthStore } from '../stores/authStore'
 import { searchLogs, type LogRow } from '../api/logs'
-import { stageLabel } from '../lib/stageLabel'
+import { normalizeStage, stageLabel } from '../lib/stageLabel'
 import EChart, { CHART_COLORS } from '../components/EChart'
 import type { EChartsCoreOption } from 'echarts/core'
 
@@ -245,15 +245,17 @@ export default function DashboardPage({ listOnly = false }: { listOnly?: boolean
     return { tone: 'default' as const, text: 'WS 未连接 · 轮询对账中' }
   }, [activeSids, wsStatus])
 
-  // 会话行：WS 进度比列表快照新时用实时值覆盖展示。
+  // 当前阶段以已提交的会话为准，WS 只补充同阶段进度。
   // useMemo 必须稳定（rows 是图表 option 的依赖）：否则每次渲染都新建 option，
   // EChart 的 notMerge setOption 会反复重启饼图入场动画（实测弧段停在起始小扇区）。
   const rows: Row[] = useMemo(() => sessions.map((s) => {
-    const live = liveProgress[s.id]
-    if (live && live.updatedAt > dayjs(s.updatedAt).valueOf()) {
-      return { ...s, live, displayStatus: live.status }
-    }
-    return { ...s, displayStatus: s.pipelineStatus }
+    const stage = normalizeStage(s.currentStage)
+    const latest = liveProgress[s.id]
+    const live = latest && latest.status === s.pipelineStatus && normalizeStage(latest.stage) === stage
+      ? latest : undefined
+    // 参数变更触发的重建和复核尚未进入审批关卡。
+    const recalculating = s.pipelineStatus === 'paused' && (stage === 'A3' || stage === 'A4')
+    return { ...s, displayStatus: recalculating ? 'running' : s.pipelineStatus, live }
   }), [sessions, liveProgress])
 
   const stats = {
@@ -379,7 +381,7 @@ export default function DashboardPage({ listOnly = false }: { listOnly?: boolean
       width: 240,
       render: (_, r) => (
         <div>
-          <div>{stageLabel(r.live?.stage ?? r.currentStage)}{r.live ? ` · ${Math.round(r.live.progress)}%` : ''}</div>
+          <div>{stageLabel(r.currentStage)}{r.live ? ` · ${Math.round(r.live.progress)}%` : ''}</div>
           {r.displayStatus === 'running' && (
             <Progress
               percent={Math.round(r.live?.progress ?? 0)}
@@ -595,7 +597,7 @@ export default function DashboardPage({ listOnly = false }: { listOnly?: boolean
                   title={r.title}
                   description={
                     <span style={{ fontSize: 12 }}>
-                      {r.projectName ? `${r.projectName} · ` : ''}{stageLabel(r.live?.stage ?? r.currentStage)}
+                      {r.projectName ? `${r.projectName} · ` : ''}{stageLabel(r.currentStage)}
                       {r.live ? ` · ${Math.round(r.live.progress)}%` : ''} · {dayjs(r.updatedAt).fromNow()}
                     </span>
                   }

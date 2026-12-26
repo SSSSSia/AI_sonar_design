@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import zipfile
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import build_opener, ProxyHandler, Request
 
@@ -20,9 +21,10 @@ PY = ROOT / 'py-engine'
 sys.path.insert(0, str(PY))
 from llm import route
 JAVA = ROOT / 'java-platform'
-SERVICES = ('gateway', 'auth', 'workflow', 'biz', 'notify')
+SERVICES = ('app',)
+LEGACY = ('gateway', 'auth', 'workflow', 'biz', 'notify')
 APPS = (*SERVICES, 'api', 'worker', 'vite')
-BASE = ('postgres', 'minio', 'rabbitmq', 'redis', 'neo4j')
+BASE = ('postgres', 'minio', 'rabbitmq', 'neo4j') + (() if os.getenv('SONAR_LITE') == '1' else ('redis',))
 REGISTRY = ROOT / 'output/dev-stack.json'
 PS = ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command']
 HTTP = build_opener(ProxyHandler({}))
@@ -31,8 +33,16 @@ HTTP = build_opener(ProxyHandler({}))
 def child_env(name=None):
     # Restrict this opt-in key to API/worker. No Docker, Vite or Java child needs it.
     env = dict(os.environ)
+    if name not in ("app", "api", "worker"):
+        env.pop("SONAR_INTERNAL_TOKEN", None)
+    if name in ("app", "api", "worker"):
+        env.update(PYTHONUTF8='1', PYTHONIOENCODING='utf-8', WORKFLOW_BASE_URL="http://127.0.0.1:8080", NOTIFY_BASE_URL="http://127.0.0.1:8080",
+                   SONAR_APP_PORT="8080", PY_ENGINE_BASE_URL="http://127.0.0.1:8090")
     if name not in ("api", "worker") or not route.pinned():
         env.pop("SILICONFLOW_API_KEY", None)
+    if name == "worker" and route.pinned():
+        # The desktop worker runs solo. Leave the foreground API responsive.
+        env.setdefault("SILICONFLOW_WORKER_INTERVAL_S", "75")
     return env
 
 
@@ -64,12 +74,11 @@ if ($running.Count) { 'busy' } else { 'clear' }
 
 
 def route_stamp():
-    if not route.pinned():
-        return "default"
-    return route.PINNED + ("+bge" if route.cloud_embeddings() else "")
+    model = route.PINNED + ("+bge" if route.cloud_embeddings() else "") if route.pinned() else "default"
+    return model + ('+pg' if os.getenv('SONAR_LITE') == '1' else '')
 
 
-def preflight():
+def preflight(*, check_only=False):
     guard_ollama()
     print("[通过] 当前未检测到本机 Ollama。运行期间请保持退出。")
     # MEMORYSTATUSEX is two DWORDs followed by seven DWORDLONGs.
@@ -78,7 +87,8 @@ def preflight():
     if ctypes.windll.kernel32.GlobalMemoryStatusEx(mem):
         print(f"[资源] 可用内存 {mem[2]/2**30:.1f} / {mem[1]/2**30:.1f} GiB，设计任务单进程串行消费")
     if route.pinned():
-        route.cloud_key()
+        if not check_only:
+            route.cloud_key()
         if route.cloud_embeddings() and (os.environ.get("KB_EMBED_MODEL", route.EMBED_MODEL) != route.EMBED_MODEL
                 or os.environ.get("KB_EMBED_DIM", "1024") != "1024"):
             raise RuntimeError("云向量配置须为 BAAI/bge-m3、1024 维，请核对原知识库索引。")
@@ -154,7 +164,8 @@ def ensure_base():
     missing = [name for name in BASE if name not in state]
     if missing:
         print('[启动] 补齐 Compose 依赖，保留已有容器')
-        result = run(['docker', 'compose', '-f', 'deploy/docker-compose.yml',
+        profile = ['--profile', 'cache'] if 'redis' in BASE else []
+        result = run(['docker', 'compose', '-f', 'deploy/docker-compose.yml', *profile,
                       'up', '-d', '--no-recreate', *BASE], 360)
         if result.returncode:
             raise RuntimeError('底座拉起失败，请检查 deploy/docker-compose.yml、.env 和 Docker 镜像')
@@ -170,7 +181,7 @@ def ensure_base():
         state = base_status()
         pending = {s: ' '.join(state.get(s, ['missing'])) for s in BASE if state.get(s) != ['running', 'healthy']}
         if not pending:
-            print('[通过] 底座 5/5 healthy')
+            print(f'[通过] 底座 {len(BASE)}/{len(BASE)} healthy')
             return
         if previous != pending:
             print('[等待]', pending)
@@ -207,6 +218,10 @@ def pdf_container(port):
 
 def configure_pdf(start=True):
     """Optional local Word → PDF, never pull an image or override a configured endpoint."""
+    if os.getenv('SONAR_DISABLE_PDF') == '1':
+        os.environ['DOCGEN_PDF_ENDPOINT'] = ''
+        print('[PDF] 按配置仅启用 Word 导出')
+        return
     if os.environ.get('DOCGEN_PDF_ENDPOINT', '').strip():
         print('[PDF] 使用已配置的转换服务')
         return
@@ -219,7 +234,7 @@ def configure_pdf(start=True):
         if state != 'running':
             if not start or state not in ('missing', 'exited', 'created') or listening(port):
                 raise RuntimeError('converter unavailable')
-            result = run(['docker', 'compose', '-f', 'deploy/docker-compose.yml', '--profile', 'app',
+            result = run(['docker', 'compose', '-f', 'deploy/docker-compose.yml', '--profile', 'pdf',
                           'up', '-d', '--no-deps', '--no-recreate', '--pull', 'never', '--no-build',
                           'gotenberg'], 15)
             if result.returncode or pdf_container(port) != 'running':
@@ -264,15 +279,15 @@ def powershell(code):
 
 def process_records():
     rows = powershell("""$procs = @(Get-CimInstance Win32_Process -Filter "Name='java.exe' OR Name='python.exe' OR Name='node.exe'" |
-      Where-Object { $_.CommandLine -match 'SNAPSHOT\\.jar|worker\\.celery_app|uvicorn api\\.main:app|[\\\\/]vite[\\\\/]bin[\\\\/]vite' } |
+      Where-Object { $_.CommandLine -match 'SNAPSHOT\\.jar|app-runtime\\.jar|worker\\.celery_app|uvicorn api\\.main:app|[\\\\/]vite[\\\\/]bin[\\\\/]vite' } |
       ForEach-Object { @{pid=$_.ProcessId; created=$_.CreationDate.ToUniversalTime().Ticks.ToString(); cmd=$_.CommandLine} })
       ConvertTo-Json -InputObject $procs -Compress""")
     return {r['pid']: r for r in json.loads(rows)}
 
 
 def matches(name, cmd):
-    if name in SERVICES:
-        return str(jar_path(name)) in cmd and ' -jar ' in cmd
+    if name in SERVICES + LEGACY:
+        return str(runtime_jar() if name=='app' else jar_path(name)) in cmd and ' -jar ' in cmd
     return {'api': '-m uvicorn api.main:app --host 127.0.0.1 --port 8090',
             'vite': 'node_modules/vite/bin/vite.js --strictPort',
             'worker': '-m celery -A worker.celery_app worker --pool=solo'}[name] in cmd
@@ -310,6 +325,11 @@ def jar_path(name):
     return JAVA / name / 'target' / f'{name}-0.1.0-SNAPSHOT.jar'
 
 
+def runtime_jar():
+    # Windows keeps a live JAR locked. Keep the build target free for the next release.
+    return REGISTRY.parent / "app-runtime.jar"
+
+
 def java_exe():
     # Oracle javapath is a launcher shim that opens another console and PID.
     cmd = run(['java', '-XshowSettings:properties', '-version'])
@@ -320,10 +340,13 @@ def java_exe():
 
 
 def spawn(name, log, wd, args):
-    with (ROOT / log).open('ab') as out:
+    logs = ROOT / "output" / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / log
+    with path.open('ab') as out:
         proc = subprocess.Popen(args, cwd=wd, env=child_env(name), stdin=subprocess.DEVNULL, stdout=out, stderr=out,
                                 creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
-    print(f'[启动] {name} PID={proc.pid}，日志 {log}')
+    print(f'[启动] {name} PID={proc.pid}，日志 {path.relative_to(ROOT)}')
     return proc
 
 
@@ -355,7 +378,37 @@ def check_existing_route(owned, live, worker):
                                "scripts\\stop-all.cmd api worker，再按当前终端配置启动。")
 
 
+def check_release_jars():
+    # Host mode starts prebuilt JARs. Refuse a partial upgrade before starting services.
+    required = (
+        'db/migration/V26__workflow_outbox.sql', 'db/migration/V27__project_visibility_and_cleanup.sql',
+        'com/sonarcad/app/SonarApplication.class', 'com/sonarcad/app/edge/EdgeAccessFilter.class',
+        'com/sonarcad/workflow/mq/OutboxDispatcher.class',
+        'com/sonarcad/notify/ws/SessionWebSocketHandler.class',
+    )
+    try:
+        with zipfile.ZipFile(jar_path("app")) as jar:
+            for entry in required:
+                jar.getinfo('BOOT-INF/classes/' + entry)
+    except (KeyError, ValueError, OSError, zipfile.BadZipFile) as exc:
+        raise RuntimeError('app 包缺失或版本过旧，请在根目录执行 mvn -f java-platform/app/pom.xml package -DskipTests') from exc
+
+
+def wait_for_app(proc=None, timeout=120):
+    deadline = time.monotonic() + timeout
+    while True:
+        if proc is not None and proc.poll() is not None:
+            break
+        if probe('app') == 'ok':
+            return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(2)
+    raise RuntimeError('app 启动或数据库迁移未就绪，未启动其余服务，请检查 output/logs/logs-java-app.log')
+
+
 def ensure_apps():
+    check_release_jars()
     owned = read_registry()
     live = process_records()
     try:
@@ -365,14 +418,22 @@ def ensure_apps():
     check_existing_route(owned, live, worker)
     started = {}
     try:
-        java = None
-        for port, name in enumerate(SERVICES, 8080):
-            if not listening(port):
-                jar = jar_path(name)
-                if not jar.is_file():
-                    raise RuntimeError(f'缺少 {name} 的 jar，请先在 java-platform 执行 mvn package -DskipTests')
-                java = java or java_exe()
-                started[name] = spawn(name, f'logs-java-{name}.log', JAVA, [java, '-jar', str(jar)])
+        import shutil
+        if len(os.getenv("SONAR_INTERNAL_TOKEN", "").strip()) < 32:
+            raise RuntimeError("请在本机 .env 配置至少 32 位的随机 SONAR_INTERNAL_TOKEN 供内部回调")
+        if any(matches(name, p["cmd"]) for name in LEGACY for p in live.values()):
+            raise RuntimeError("发现旧版 Java 服务，请确认无任务后通过 stop-all.cmd 停止本项目旧版")
+        if listening(8080):
+            if not any(matches("app", p["cmd"]) for p in live.values()):
+                raise RuntimeError("8080 已被其他服务占用，不复用未知服务")
+        else:
+            runtime = runtime_jar()
+            if runtime.resolve().parent != ROOT / "output" or runtime.is_symlink():
+                raise RuntimeError("运行目录异常")
+            shutil.copyfile(jar_path('app'), runtime)
+            started['app'] = spawn('app', 'logs-java-app.log', JAVA,
+                                    [java_exe(), '-Dserver.address=127.0.0.1', '-jar', str(runtime)])
+        wait_for_app(started.get('app'))
         if not listening(8090):
             started['api'] = spawn('api', 'logs-py-api.log', PY, [sys.executable, '-m', 'uvicorn', 'api.main:app',
                    '--host', '127.0.0.1', '--port', '8090', '--timeout-keep-alive',
@@ -433,7 +494,7 @@ def check_apps(wait):
                 print('[通过] 本地服务及队列已就绪 http://localhost:5173 （未调用模型或提交设计任务）')
                 return
             if time.monotonic() >= deadline:
-                raise RuntimeError('服务未就绪，请检查对应 logs-java-*.log、logs-py-*.log 或 logs-vite.log')
+                raise RuntimeError('服务未就绪，请检查 output/logs 下对应的应用、Python 或前端日志')
             time.sleep(4)
 
 
@@ -464,12 +525,15 @@ def main():
 
 def dispatch(opts, parser):
     if opts.stop:
-        if any(n not in APPS for n in opts.names):
+        if any(n not in APPS + LEGACY for n in opts.names):
             parser.error('可选服务 ' + ', '.join(APPS))
-        return stop_apps(opts.names or APPS, opts.dry_run)
+        return stop_apps(opts.names or (*APPS, *(n for n in LEGACY if n in read_registry())), opts.dry_run)
     if opts.dry_run or opts.names:
         parser.error('服务名和 --dry-run 仅与 --stop 一起使用')
-    preflight()
+    if not opts.check and route.pinned() and not os.environ.get("SILICONFLOW_API_KEY") and sys.stdin.isatty():
+        import getpass
+        os.environ["SILICONFLOW_API_KEY"] = getpass.getpass("SiliconFlow API Key (不显示，不保存): ")
+    preflight(check_only=opts.check)
     if opts.preflight:
         return
     if opts.check:
@@ -478,7 +542,7 @@ def dispatch(opts, parser):
         state = base_status()
         if not all(state.get(s) == ['running', 'healthy'] for s in BASE):
             raise RuntimeError('底座未就绪 ' + str({s: state.get(s) for s in BASE}))
-        print('[通过] 底座 5/5 healthy')
+        print(f'[通过] 底座 {len(BASE)}/{len(BASE)} healthy')
     else:
         ensure_engine()
         ensure_base()

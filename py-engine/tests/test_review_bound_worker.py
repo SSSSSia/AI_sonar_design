@@ -1,4 +1,5 @@
 """返工消息的裁决约束与副作用。模拟模型和数据库响应，使用实际 Celery 任务入口。"""
+from contextlib import nullcontext
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -18,8 +19,9 @@ def io(monkeypatch):
         monkeypatch.setattr(tasks, name, getattr(fake, name))
     monkeypatch.setattr(tasks, "_kb_name", lambda k: k)
     monkeypatch.setattr(ir_store, "_connect", fake.db)
-    monkeypatch.setattr(ir_store, "update_stage", fake.update)
+    monkeypatch.setattr(ir_store, "update_stage", fake.update, raising=False)
     monkeypatch.setattr(ir_store, "get_latest_snapshot", fake.latest)
+    monkeypatch.setattr(ir_store, "effective_ir0_for_retrieval", lambda sid, data: data)
     monkeypatch.setattr(ir_store, "count_snapshots", Mock(return_value=2))
     monkeypatch.setattr(service, "get_knowledge_service", lambda: fake.kb)
     monkeypatch.setattr(session_meta, "_connect", fake.meta)
@@ -110,7 +112,7 @@ def test_first_delivery_keeps_legacy_signature_and_skips_conflicted_build(io):
     io.cur.fetchone.side_effect = [(True,), *data, *data]
     with pytest.raises(RuntimeError,match="冲突"):
         tasks.a3_task.run("s")
-    io._fire_session_event.assert_called_once_with("s","FAIL")
+    io._fire_session_event.assert_called_once_with("s", "FAIL", stage="A3", input_id="input")
     io.run.assert_not_called()
 
 
@@ -121,8 +123,21 @@ def test_malformed_id_is_not_an_initial_run(io):
     io.update.assert_not_called()
 
 
+@pytest.fixture
+def initial(io, monkeypatch):
+    def claim(sid, stage, *_):
+        job = Mock(sid=sid, stage=stage, existing_version=None, input_id="input")
+        job.inputs = {"IR" + str(int(stage[-1]) - 1): io.latest.return_value}
+        job.save = io.save
+        return nullcontext(job)
+
+    io.save.return_value = 1
+    monkeypatch.setattr(tasks.stage_delivery, "claim", claim)
+    return io
+
+
 @pytest.mark.parametrize("row", [None, {"kb_ids":"not-json"}, {"kb_ids":["not-uuid"]}])
-def test_corrupt_scope_does_not_fall_back_to_auto(io, row):
+def test_corrupt_scope_does_not_fall_back_to_auto(io, row, initial):
     io.meta.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value.fetchone.return_value = row
     io.latest.return_value = {"raw_text":"设计"}
     with pytest.raises((RuntimeError, ValueError)):
@@ -136,21 +151,19 @@ def test_kb_extraction_does_not_take_debug_queue():
     assert route["queue"].name == "sonarcad.kb"
 
 
-def test_explicit_session_memory_passes_through_worker_without_auto_adoption(io, monkeypatch):
+def test_explicit_session_memory_passes_through_worker_without_auto_adoption(io, initial):
     ref = dict(id="1" * 32, source_session_id="2" * 32, source_ir2_version=2, name="声速",
                key="speed", unit="m/s", value="1480")
-    saved = Mock(return_value=1)
-    monkeypatch.setattr(ir_store, "save_snapshot", saved)
     io.latest.return_value = {"raw_text":"核对线阵", "memory_refs":[ref]}
     io.run.return_value = dict(objectives=[], sub_queries=["a","b","c","d"],
                                missing_items=[], retrieved_context=[])
     tasks.a1_task.run("s")
-    ir1 = saved.call_args.args[2]
+    ir1 = io.save.call_args.args[0]
     assert ir1["memory_refs"] == [ref] and ir1["objectives"] == []
     assert ir1["kb_selection"]["mode"] == "manual"
     io.latest.return_value = ir1
     io.run.return_value = dict(design_document="待查", parameters=[])
     tasks.a2_task.run("s")
-    ir2 = saved.call_args.args[2]
+    ir2 = io.save.call_args.args[0]
     assert ir2["memory_review"] == [{**ref, "status":"pending"}]
     assert ir2["parameters"] == []

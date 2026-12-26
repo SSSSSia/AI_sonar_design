@@ -11,6 +11,7 @@ from ir_contract import validate_ir
 from knowledge.service import GraphRAGService, RetrievalResult
 
 QUERIES = ["阵元间距", "工作深度", "壳体强度", "功耗"]
+OTHER_QUERIES = ["安装方式", "线缆连接", "壳体强度"]
 DOC = {"doc_id": "d", "location": "p1", "text": "阵元间距为 20 mm。"}
 GRAPH = {"doc_id": "d", "location": "Component:耐压壳", "text": "额定工作深度", "kind": "graph"}
 
@@ -68,6 +69,8 @@ def test_graph_cue_recovers_original_text_without_expanding_scope(scope):
         calls.append((q, kb_ids))
         if q == "工作深度":
             return [RetrievalResult("", "graph", hits=[GRAPH])]
+        if q.startswith("工作深度 "):
+            return [RetrievalResult("", "vector", hits=[dict(DOC, text="工作深度为 100 m。", location=q)])]
         return [RetrievalResult("", "vector", hits=[dict(DOC, location=q)])]
 
     ir1 = plan(batch, scope=scope)
@@ -206,7 +209,7 @@ def test_partial_dimensions_promote_the_document_but_name_the_gap():
                     text="#### 水听器\n- 长度：80 mm\n- 禁止直接用于其他型号。")])]
         return [RetrievalResult("", "bm25", hits=[DOC])]
 
-    ir1 = plan(batch, queries=[query, *QUERIES[:3]], scope=["kb-x"])
+    ir1 = plan(batch, queries=[query, *OTHER_QUERIES], scope=["kb-x"])
     entry = ir1["retrieval_trace"][0]
     assert entry["decision"] == "review" and entry["status"] == "document"
     assert entry["stop_reason"] == "round_limit" and len(entry["attempts"]) == 2
@@ -228,7 +231,7 @@ def test_single_named_dimension_requires_the_requested_component_and_field(field
             hits.append(dict(DOC, location="p2", text=f"水听器{field}为 30 mm。"))
         return [RetrievalResult("", "bm25", hits=hits)]
 
-    ir1 = plan(batch, queries=[query, *QUERIES[:3]])
+    ir1 = plan(batch, queries=[query, *OTHER_QUERIES])
     entry = ir1["retrieval_trace"][0]
     assert [a["query"] for a in entry["attempts"]] == [query, f"水听器 {field}"]
     assert entry["decision"] == "candidate" and ir1["missing_items"] == ["材料待定"]
@@ -244,7 +247,7 @@ def test_all_explicit_dimensions_in_one_document_need_no_followup(text):
     def batch(queries):
         return [RetrievalResult("", "bm25", hits=[dict(DOC, text=text)])]
 
-    ir1 = plan(batch, queries=["水听器外径、长度", *QUERIES[:3]])
+    ir1 = plan(batch, queries=["水听器外径、长度", *OTHER_QUERIES])
     entry = ir1["retrieval_trace"][0]
     assert entry["decision"] == "candidate" and len(entry["attempts"]) == 1
     assert ir1["missing_items"] == ["材料待定"]
@@ -310,7 +313,7 @@ def test_dimensions_incomplete_candidates_are_not_automatic_matches(text):
     def batch(queries):
         return [RetrievalResult("", "bm25", hits=[dict(DOC, text=text)])]
 
-    ir1 = plan(batch, queries=["水听器外径、长度", *QUERIES[:3]])
+    ir1 = plan(batch, queries=["水听器外径、长度", *OTHER_QUERIES])
     entry = ir1["retrieval_trace"][0]
     assert entry["decision"] == "review" and entry["status"] == "document"
     assert entry["stop_reason"] == "no_new_evidence"

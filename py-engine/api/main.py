@@ -29,6 +29,7 @@ from app_config import (
 )
 from api.attachments import router as attachments_router
 from api.kb import router as kb_router
+from api.project_access import require_project
 from api.authz import require_admin, require_user
 from api.cad import router as cad_router
 from api.cad_agent import router as cad_agent_router
@@ -81,9 +82,9 @@ app = FastAPI(
 app.include_router(kb_router, prefix="/api/v1")
 app.include_router(attachments_router, prefix="/api/v1")  # gateway /api/v1/attachments/**（T18.5 会话参考图）
 app.include_router(ref_scripts_router, prefix="/api/v1")  # gateway /api/v1/kb/references/**（T16.1 范例库）
-app.include_router(cad_router, prefix="/api/v1")  # gateway /api/v1/kb/** 直转（T3.1）
-app.include_router(cad_agent_router, prefix="/api/v1")  # gateway /api/v1/cad-agent/**（T8.3 微调）
-app.include_router(logs_router, prefix="/api/v1")  # gateway /api/v1/logs/**（会话运行日志留存回放）
+app.include_router(cad_router, prefix="/api/v1", dependencies=[Depends(require_project)])  # gateway /api/v1/kb/** 直转（T3.1）
+app.include_router(cad_agent_router, prefix="/api/v1", dependencies=[Depends(require_project)])  # gateway /api/v1/cad-agent/**（T8.3 微调）
+app.include_router(logs_router, prefix="/api/v1", dependencies=[Depends(require_project)])  # gateway /api/v1/logs/**（会话运行日志留存回放）
 app.include_router(metadata_router, prefix="/api/v1")  # gateway /api/v1/metadata/**（T13.7 基础元数据）
 
 
@@ -154,14 +155,9 @@ if HAS_PROMETHEUS:
 
 
 def _mask(url: str) -> str:
-    """连接串中的密码脱敏。"""
-    if "://" in url and "@" in url:
-        scheme, rest = url.split("://", 1)
-        if ":" in rest.split("@", 1)[0]:
-            creds, host = rest.rsplit("@", 1)
-            user = creds.split(":", 1)[0]
-            return f"{scheme}://{user}:****@{host}"
-    return url
+    """Only disclose the backend kind, never connection options or user data."""
+    scheme, sep, _ = url.partition("://")
+    return scheme if sep and scheme in ("amqp", "amqps", "redis", "rediss", "db+postgresql+psycopg") else "custom"
 
 
 @app.get("/healthz")
@@ -197,7 +193,7 @@ async def healthz():
             health["broker"] = "unreachable: 探测超时（broker 无响应）"
         except Exception as exc:
             health["status"] = "degraded"
-            health["broker"] = f"unreachable: {exc}"
+            health["broker"] = f"unreachable: {type(exc).__name__}"
     health["broker_url"] = _mask(CELERY_BROKER_URL)
     health["result_backend"] = _mask(CELERY_RESULT_BACKEND)
     health["workflow_base_url"] = WORKFLOW_BASE_URL

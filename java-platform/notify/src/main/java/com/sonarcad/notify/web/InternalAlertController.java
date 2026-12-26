@@ -35,8 +35,8 @@ public class InternalAlertController {
         this.notifications = notifications;
     }
 
-    /** 开发默认信任 token（AM 0.27 webhook 无法注入自定义头，改 Bearer；上线必改，同 admin/admin123 纪律）。 */
-    private static final String BRIDGE_TOKEN = "sonarcad-alert-bridge";
+    @org.springframework.beans.factory.annotation.Value("${SONAR_INTERNAL_TOKEN:}")
+    private String bridgeToken;
 
     @PostMapping
     @SuppressWarnings("unchecked")
@@ -44,7 +44,7 @@ public class InternalAlertController {
                                                        @RequestHeader(value = "X-User-Id", required = false) String userId,
                                                        @RequestHeader(value = "Authorization", required = false) String authorization) {
         boolean trusted = (userId != null && !userId.isBlank())
-                || BRIDGE_TOKEN.equals(bearerOf(authorization));
+                || (!bridgeToken.isBlank() && bridgeToken.equals(bearerOf(authorization)));
         if (!trusted) {
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("code", 401, "message", "缺少 X-User-Id 信任头或合法 Bearer token"));

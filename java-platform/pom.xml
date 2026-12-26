@@ -30,6 +30,7 @@
         <module>workflow</module>
         <module>biz</module>
         <module>notify</module>
+        <module>app</module>
     </modules>
 
     <dependencyManagement>

@@ -59,6 +59,22 @@ def _safe_rel_type(rel: str) -> str:
     return cleaned or "RELATED_TO"
 
 
+def _surviving_sources(rows, doc_id):
+    entities, relations = {}, {}
+    for row in rows:
+        if not row.get("graph_key") or row["doc_id"] == doc_id:
+            continue
+        data = row.get("payload") or {}
+        owner = {"doc": row["doc_id"], "description": str(data.get("description") or "")}
+        if row["kind"] == "entity":
+            entities.setdefault(f"{_safe_label(row['etype'])}:{row['graph_key']}", owner)
+        elif data.get("source") and data.get("target"):
+            key = ":".join((_content_key(data["source"]), _safe_rel_type(row["etype"]),
+                            _content_key(data["target"])))
+            relations.setdefault(key, owner)
+    return entities, relations
+
+
 def _match_terms(query: str, max_terms: int = 12) -> list[str]:
     """查询词提取：空格词 + 中文 2-gram，去重、长短语优先，限制条数（防 Cypher 参数爆炸）。"""
     seen: list[str] = []
@@ -139,15 +155,36 @@ class Neo4jStore:
         return records
 
     def deprecate_by_source_doc(self, doc_id: str) -> int:
-        """文档删除的图谱同步（§6 ⑦）：该文档来源的实体不删、标 deprecated。"""
+        """共用节点/关系转交给其他已入图的确认记录，独占来源标记失效。"""
+        from storage import kb_store
+
+        # 旧图的 MERGE 只保留了第一个 source_doc。不能把共享节点的原文
+        # 和语义向量冒充为第二篇文档的内容。只有已落 graph_key 的记录可接管。
+        owners, relations = _surviving_sources(kb_store.get_confirmed_extractions(), doc_id)
+
+        def release(tx):
+            tx.run(
+                "MATCH (a)-[r]->(b) WHERE r.source_doc=$doc AND NOT coalesce(r.deprecated,false) "
+                "WITH r,$owners[a.key + ':' + type(r) + ':' + b.key] AS alt "
+                "SET r.source_doc=coalesce(alt.doc, $doc), "
+                "r.deprecated=(alt IS NULL AND r.source_session IS NULL), "
+                "r.description=CASE WHEN alt IS NULL THEN r.description ELSE alt.description END",
+                doc=doc_id, owners=relations,
+            ).consume()
+            return tx.run(
+                "MATCH (e) WHERE e.source_doc=$doc AND NOT coalesce(e.deprecated,false) "
+                "WITH e,head([label IN labels(e) WHERE label <> 'KnowledgeEntity']) AS label "
+                "WITH e,$owners[label + ':' + e.key] AS alt "
+                "SET e.source_doc=coalesce(alt.doc, $doc), "
+                "e.deprecated=(alt IS NULL AND e.source_session IS NULL), "
+                "e.description=CASE WHEN alt IS NULL OR e.edit_revision IS NOT NULL "
+                "THEN e.description ELSE alt.description END "
+                "REMOVE e.description_embedding RETURN count(e) AS c",
+                doc=doc_id, owners=owners,
+            ).single()["c"]
+
         with self._get_driver().session() as session:
-            result = session.run(
-                "MATCH (e) WHERE e.source_doc = $doc_id AND coalesce(e.deprecated, false) = false "
-                "SET e.deprecated = true RETURN count(e) AS c",
-                doc_id=doc_id,
-            )
-            record = result.single()
-            return record["c"] if record else 0
+            return session.execute_write(release)
 
     def delete_by_source_session(self, session_id: str) -> int:
         """按会话 id 删除其来源节点（e2e teardown 测试卫生，M-2 欠账清偿）。
@@ -420,6 +457,7 @@ class Neo4jStore:
             "WITH a,b,r,head([t IN labels(a) WHERE t <> 'KnowledgeEntity']) AS al, "
             "head([t IN labels(b) WHERE t <> 'KnowledgeEntity']) AS bl "
             "WHERE [a.key,al] IN $ids AND [b.key,bl] IN $ids "
+            "AND NOT coalesce(r.deprecated,false) "
             "AND ($all OR (r.source_doc IS NULL AND r.kb_id IS NULL) "
             "OR r.source_doc IN $docs OR r.kb_id IN $bases) "
             "RETURN a.key AS source, b.key AS target, al AS source_label, bl AS target_label, "
@@ -460,6 +498,7 @@ class Neo4jStore:
                 return {"center": None, "nodes": [], "edges": []}
             rows = session.run(
                 f"MATCH path=(c {{key: $key}})-[r*1..{depth}]-(n) WHERE n.key IS NOT NULL AND c <> n "
+                "AND all(edge IN relationships(path) WHERE NOT coalesce(edge.deprecated,false)) "
                 "AND ($label IS NULL OR $label IN labels(c)) "
                 "AND (NOT $scoped OR all(v IN nodes(path) WHERE coalesce(v.deprecated,false) = false "
                 "AND (v.source_doc IN $docs OR v.kb_id IN $bases))) "

@@ -106,3 +106,18 @@ def test_should_backoff_classification():
     assert _should_backoff(httpx.ConnectError("x")) is True
     assert _should_backoff(_status_error(401)) is False
     assert _should_backoff(_status_error(422)) is False
+
+
+@pytest.mark.parametrize("retry,expected", [("17", [17]), ("600", [])])
+def test_retry_after_respects_budget(monkeypatch, _single, retry, expected):
+    calls = []
+    def limited(*args, **kwargs):
+        calls.append(True)
+        exc = _status_error(429)
+        exc.response.headers["Retry-After"] = retry
+        raise exc
+    monkeypatch.setattr(adapter_mod.httpx, "stream", limited)
+    with pytest.raises(RuntimeError):
+        adapter_mod.llm_adapter.chat([{"role": "user", "content": "hi"}])
+    assert _single == expected
+    assert len(calls) == len(expected) + 1

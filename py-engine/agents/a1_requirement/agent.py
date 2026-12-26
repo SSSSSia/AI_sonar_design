@@ -36,6 +36,7 @@ from agents.retrieval_context import snapshot
 from ir_contract import validate_ir
 from llm import vision as llm_vision
 from llm.context_window import require_fit
+from solver.requirements import checked_objectives, restricted
 from storage import object_store
 
 logger = logging.getLogger("sonarcad.a1")
@@ -92,10 +93,25 @@ class A1Agent:
 
         # T18.5（ADR-017）：用户附图 VLM 预读——描述性 caption 注入需求 prompt；
         # 无 attachments/读取或预读失败 → None → 不注入（IR0 旧形态逐字节，A-16 如实）
-        reading = self._read_attachments(ir0)
-
+        draft = ir0.get("_user_revision")
+        reading = None if draft else self._read_attachments(ir0)
         plan = self._plan(raw_text, reading)
+        # 修订稿由服务端从用户快照加载，规划器只负责生成新的检索词。
+        # 不允许旧附图、旧工况或模型重写的取值覆盖已确认的设计目标。
+        if draft:
+            goals, pending = checked_objectives(draft["objectives"])
+            plan.update(objectives=goals, missing_items=list(dict.fromkeys([*draft["missing_items"], *pending])),
+                        device_type=draft.get("device_type") or plan.get("device_type"))
+        else:
+            plan["objectives"], pending = checked_objectives(plan["objectives"], raw_text)
+            plan["missing_items"].extend(pending)
         sub_queries = list(plan["sub_queries"])
+        if draft:
+            # 即使模型没有复述改动后的工况，也要实际按人工确认后的值查一次。
+            explicit = " ".join(f"{o['dimension']} {o['value']}" for o in plan["objectives"]
+                                if o["explicit"] and o["dimension"] != "原始需求")
+            if explicit and raw_text not in sub_queries[0]:
+                sub_queries[0] = f"{explicit[:400]} {sub_queries[0]}"
         # 返工批注仅引导补充查证，不改原需求、不交给目标提取器赋值。
         focus = " ".join((revision or "").split())[:180]
         # 记忆只提供待查证的参量名称，历史值与原文均不进入需求提取或知识库查询。
@@ -122,7 +138,9 @@ class A1Agent:
             "retrieval_trace": trace,
         }
         # 只传递本次短原句，不重放历史偏好或整份 IR0。
-        brief = task_memory.excerpts(raw_text, user=True)
+        brief = draft.get("brief_notes", []) if draft else task_memory.excerpts(raw_text, user=True)
+        if draft and draft.get("parameter_confirmations"):
+            ir1["parameter_confirmations"] = draft["parameter_confirmations"]
         if brief:
             ir1["brief_notes"] = brief
         # device_type 初判透传（T19.3）：A1 未判出则省略字段（A-16，旧快照形态）
@@ -142,9 +160,12 @@ class A1Agent:
                 if missing and item["decision"] == "candidate":
                     item.update(decision="review", stop_reason="budget_limit")
                 if missing and request[1]:
-                    subject = f"{request[0]}的{'、'.join(missing)}"
+                    subject = (request[0] + "的" if request[0] else "") + "、".join(missing)
             if item["decision"] == "review":
-                ir1["missing_items"].append(f"待核对（{gaps[item['status']]}）{subject}")
+                reason = gaps[item["status"]]
+                if item["status"] == "document" and request and not request[0]:
+                    reason = "已有相关段落，缺少对应参数的明确取值与单位"
+                ir1["missing_items"].append(f"待核对（{reason}）{subject}")
         if not retrieved:
             ir1["missing_items"].append("知识库检索无可用结果，相关知识缺失（如实标注）")
         return validate_ir("IR1", ir1)
@@ -204,7 +225,7 @@ class A1Agent:
         描述文本（供 prompt 注入）。
 
         诚实降级（A-16）：单张下载失败跳过该张；全部失败/VLM 失败→None 不注入——
-        管线不因附图预读失败而阻塞；caption 全文进日志（trace 可查），不进 IR1 契约
+        管线不因附图预读失败而阻塞；日志只保留计数，不记录图片内容，不进 IR1 契约
         （加法演进留观察）。无 attachments→零行为（不触 MinIO 不调 VLM）。
         """
         refs = ir0.get("attachments")
@@ -218,7 +239,7 @@ class A1Agent:
                 pngs.append(object_store.download_bytes(
                     str(ref.get("bucket")), str(ref.get("object_key"))))
             except Exception as exc:  # 单张失败跳过该张（材料缺位如实）
-                logger.warning("A1 附图读取失败（跳过）: %s: %s", ref.get("object_key"), exc)
+                logger.warning("A1 附图读取失败（跳过）: %s", type(exc).__name__)
         if not pngs:
             logger.info("A1 附图全部读取失败（无预读注入）")
             return None
@@ -226,7 +247,7 @@ class A1Agent:
         if not text:
             logger.info("A1 附图 VLM 预读失败（供应商/超时），不注入（A-16 如实）")
             return None
-        logger.info("A1 附图预读完成（%d 张）: %s", len(pngs), text[:160])
+        logger.info("A1 附图预读完成（%d 张，%d 字）", len(pngs), len(text))
         return f"用户附图（VLM 预读描述，可能不准确，仅供参考）：\n{text}"
 
     @staticmethod
@@ -370,22 +391,38 @@ _DIMENSIONS = re.compile(r"外径|内径|直径|半径|长度|宽度|高度|厚�
 _SIZE_VALUE = re.compile(
     r"(?:单段|总|外|内)?(半径|长度|宽度|高度|厚度|壁厚|外径|内径|直径)"
     r"[\s:：=为约]*\d+(?:\.\d+)?\s*(?:mm|cm|m|毫米|厘米|米)(?![a-zA-Z/²³])", re.I)
+_ACOUSTIC_FIELDS = {
+    "阵元间距": r"mm|cm|m|毫米|厘米|米",
+    "工作频率": r"[kM]?Hz|赫兹|千赫兹",
+    "中心频率": r"[kM]?Hz|赫兹|千赫兹",
+    "工作深度": r"m|米",
+    "设计深度": r"m|米",
+    "声速": r"m/s|米/秒",
+}
+_ACOUSTIC_VALUES = {
+    field: re.compile(re.escape(field) + r"\s*(?:[:：=]|设为|设置为|采用|取值为|取|为)?\s*"
+                      r"(?:\d+(?:\.\d+)?|\.\d+)\s*(?:" + token + r")(?![a-zA-Z/²³\d])", re.I)
+    for field, token in _ACOUSTIC_FIELDS.items()
+}
 
 
 def _dimension_request(query: str) -> tuple[str, tuple[str, ...]] | None:
     fields = tuple(dict.fromkeys(_DIMENSIONS.findall(query)))
+    acoustic = tuple(field for field in _ACOUSTIC_FIELDS if field in query)
     if not fields and "尺寸" not in query:
-        return None
+        return ("", acoustic) if acoustic else None
     match = re.match(
         r"^(?:检索查询[：:]\s*)?([\u4e00-\u9fff]{2,14}?)\s*的?\s*(?:精确|几何|具体|外形|关键)?"
         r"(?:尺寸|外径|内径|长度|宽度|高度|厚度|壁厚|半径|直径)", query.strip())
     if not match or match[1].endswith(("部件", "组件", "元器件", "系统", "设备", "空间", "参数")):
-        return None
-    return match[1], fields
+        return ("", acoustic) if acoustic else None
+    return match[1], (*fields, *acoustic)
 
 
 def _dimension_query(request: tuple[str, tuple[str, ...]], missing: tuple[str, ...]) -> str:
     part, fields = request
+    if not part:
+        return " ".join([*missing, "具体取值 单位 适用工况"])
     # 点名的尺寸逐项原样补查，不用半径替代外径、内径或直径。
     return " ".join([part, *(missing if fields else ("半径", "长度"))])
 
@@ -401,7 +438,12 @@ def _dimension_evidence(
     direct = re.compile(r"(?:^|[\s，,。；;：:])" + re.escape(part) + r"\s*的?\s*[:：]?\s*$")
 
     def covered(row: dict) -> set[str]:
-        found = set()
+        text = row["snippet"]
+        found = {field for field in fields if field in _ACOUSTIC_VALUES
+                 and any(not restricted(text, m.start(), m.end())
+                         for m in _ACOUSTIC_VALUES[field].finditer(text))}
+        if not part:
+            return found
         active = False
         for line in row["snippet"].splitlines():
             if line.lstrip().startswith("#"):
@@ -412,7 +454,8 @@ def _dimension_evidence(
                 prefix = line[:value.start()]
                 # 仅允许同一行紧邻并列的尺寸继承部件名，遇到别的主语立即断开。
                 adjacent = end is not None and re.fullmatch(r"\s*(?:[，,、；;]|和|及|与)?\s*", prefix[end:])
-                if direct.search(prefix) or (active and re.fullmatch(r"[\s\-*•]*", prefix)) or adjacent:
+                if (direct.search(prefix) or (active and re.fullmatch(r"[\s\-*•]*", prefix)) or adjacent
+                        ) and not restricted(line, value.start(), value.end()):
                     found.add(value[1] if fields else "尺寸")
                     end = value.end()
                 else:

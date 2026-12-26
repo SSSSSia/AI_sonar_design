@@ -49,7 +49,17 @@ class ProjectMemberControllerTest {
                 OWNER_ID, "designer");
 
         assertThat(out.data()).containsEntry("username", "bob").containsEntry("role", "member");
-        verify(memberMapper).upsert(PID, "u-bob", "member");
+        verify(memberMapper).addMember(PID, "u-bob");
+    }
+
+    @Test
+    void adminCannotDemoteOwnerByAddingThemAsMember() {
+        when(memberMapper.findUserIdByUsername("alice")).thenReturn(OWNER_ID);
+        when(memberMapper.memberRole(PID, OWNER_ID)).thenReturn("owner");
+        assertThatThrownBy(() -> controller.add(PID,
+                new ProjectMemberController.AddMemberRequest("alice", "member"), "u-admin", "admin"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("项目负责人");
+        org.mockito.Mockito.verify(memberMapper, org.mockito.Mockito.never()).addMember(anyString(), anyString());
     }
 
     @Test

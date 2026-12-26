@@ -65,8 +65,7 @@ def _login() -> str:
 
 
 def _h(token: str) -> dict:
-    return {"Authorization": f"Bearer {token}",
-            "X-User-Id": "t113-e2e-admin", "X-User-Roles": "admin"}
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _wait_session(token: str, status: str, stage: str, timeout_s: float = 120.0) -> dict:
@@ -89,7 +88,7 @@ def _ir2_content() -> dict:
         "design_document": "# 拖曳阵方案\n\n## 参数表\n\n## 溯源\n",
         "parameters": [{
             "id": "P-901", "name": "基段长度", "value": 100, "unit": "mm",
-            "source_type": "estimated", "source_ref": "任务书",
+            "source_type": "estimated", "source_ref": "IR1.objectives",
             "derivation": "基段长度 len=100 mm，按任务书区间取中值",
             "confidence": "medium", "trace_id": "t-e1-901",
         }],
@@ -191,7 +190,8 @@ def env():
             cli = object_store._get_client()
             names = [o.object_name for o in cli.list_objects(bucket, prefix=f"{SID}/", recursive=True)]
             if names:
-                for e in cli.remove_objects(bucket, names):
+                from minio.deleteobjects import DeleteObject
+                for e in cli.remove_objects(bucket, (DeleteObject(n) for n in names)):
                     pass
         except Exception:
             pass
@@ -209,7 +209,7 @@ def test_e1_reverse_write_full_loop(env):
     from storage import ir_store
 
     # ① 建微调会话（基线 = 落库构造的 IR3 v1，P-901 联动 SEG-01 dim0=100mm）
-    r = httpx.post(f"{PYAPI}/api/v1/cad-agent/sessions/{SID}/tune", headers=_h(token), timeout=15)
+    r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/sessions/{SID}/tune", headers=_h(token), timeout=15)
     assert r.status_code == 200, r.text
     tune_id = r.json()["id"]
     assert r.json()["baseline_ir_version"] == base_v
@@ -218,15 +218,15 @@ def test_e1_reverse_write_full_loop(env):
     step_path = str(Path(tempfile.gettempdir()) / "t113_tuned.step")
     _build_step(step_path, length=120.0)
     with open(step_path, "rb") as f:
-        r = httpx.post(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/versions/manual",
-                       headers=_h(token), files={"step_file": ("tuned.step", f, "application/step")},
+        r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/versions/manual",
+                       headers=_h(token), data={"expected_ir3_version": base_v}, files={"step_file": ("tuned.step", f, "application/step")},
                        timeout=60)
     assert r.status_code == 200, r.text
     tuned_v = r.json()["ir_version"]
     assert tuned_v == base_v + 1
 
     # ③ 提案应生成：100 → 120（+20%）
-    r = httpx.get(f"{PYAPI}/api/v1/cad-agent/sessions/{SID}/param-proposals",
+    r = httpx.get(f"{GATEWAY}/api/v1/cad-agent/sessions/{SID}/param-proposals",
                   params={"status": "proposed"}, headers=_h(token), timeout=10)
     assert r.status_code == 200, r.text
     proposals = r.json()["proposals"]
@@ -235,9 +235,15 @@ def test_e1_reverse_write_full_loop(env):
     assert p["param_id"] == "P-901" and p["old_value"] == 100 and p["new_value"] == 120
     assert p["delta_pct"] == 20.0 and p["ir3_version"] == tuned_v
 
+    closed = httpx.post(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/finalize", headers=_h(token), timeout=15)
+    assert closed.status_code == 200, closed.text
+    _wait_session(token, "paused", "gate2", timeout_s=120)
+    prior_report = ir_store.get_latest_version(SID, "IR4")
+    assert prior_report > 0
+
     # ④ 确认回写 → IR2 v2 + A4 重派
-    r = httpx.post(f"{PYAPI}/api/v1/cad-agent/sessions/{SID}/param-proposals/confirm",
-                   headers=_h(token), json={"proposal_ids": [p["id"]]}, timeout=15)
+    r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/sessions/{SID}/param-proposals/confirm",
+                   headers=_h(token), json={"expected_ir2_version": 1, "expected_ir3_version": tuned_v, "proposal_ids": [p["id"]]}, timeout=15)
     assert r.status_code == 200, r.text
     resp = r.json()
     assert resp["applied"] == 1 and resp["ir2_version"] == 2 and resp["redispatched"] is True
@@ -254,15 +260,18 @@ def test_e1_reverse_write_full_loop(env):
 
     # ⑥ A4 重算 → 自动重挂 gate2（复用 pauseAtGate 乐观条件，复审链路）
     _wait_session(token, "paused", "gate2", timeout_s=120)
+    report_version = ir_store.get_latest_version(SID, "IR4")
+    assert report_version > prior_report
 
     # ⑦ 审阅关②批准（复审通过）→ A5 → completed（E1 闭环终点）
     r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{SID}/reviews/gate2",
-                   headers=_h(token), json={"decision": "approved"}, timeout=15)
+                   headers=_h(token), json={"decision": "approved", "expectedSnapshotVersion": tuned_v,
+                                            "expectedIr4Version": report_version}, timeout=15)
     assert r.status_code == 200, r.text
     _wait_session(token, "completed", "A5", timeout_s=180)
 
     # ⑧ 提案终态 applied
-    r = httpx.get(f"{PYAPI}/api/v1/cad-agent/sessions/{SID}/param-proposals",
+    r = httpx.get(f"{GATEWAY}/api/v1/cad-agent/sessions/{SID}/param-proposals",
                   headers=_h(token), timeout=10)
     assert r.json()["proposals"][0]["status"] == "applied"
     assert r.json()["proposals"][0]["applied_ir2_version"] == 2

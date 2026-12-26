@@ -34,11 +34,15 @@ docker exec "$MINIO_CONTAINER" python /app/deploy_backup_minio.py > /dev/null
 docker cp "$MINIO_CONTAINER":/tmp/minio-snapshot.tar.gz "$OUT/minio-snapshot.tar.gz"
 
 # ③ Redis RDB（BGSAVE 后拷贝 dump.rdb；AOF 亦在 redis-data 卷，README 见 RPO 说明）
-echo "==> [3/5] Redis BGSAVE"
-docker exec "$REDIS_CONTAINER" redis-cli BGSAVE || true
-sleep 2
-docker cp "$REDIS_CONTAINER":/data/dump.rdb "$OUT/redis-dump.rdb" 2>/dev/null \
-  || echo "  （redis dump 拷贝失败——检查 REDIS_CONTAINER 名，跳过不阻断）"
+if [ "${SONAR_LITE:-0}" = "1" ] || [ "$(docker inspect -f '{{.State.Running}}' "$REDIS_CONTAINER" 2>/dev/null || true)" != true ]; then
+  echo "==> [3/5] 跳过可选 Redis（精简模式或容器未运行）"
+else
+  echo "==> [3/5] Redis BGSAVE"
+  docker exec "$REDIS_CONTAINER" sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli BGSAVE' || true
+  sleep 2
+  docker cp "$REDIS_CONTAINER":/data/dump.rdb "$OUT/redis-dump.rdb" 2>/dev/null \
+    || echo "  （redis dump 拷贝失败——检查 REDIS_CONTAINER 名，跳过不阻断）"
+fi
 
 # ④ RabbitMQ definitions（交换机/队列/绑定拓扑）
 echo "==> [4/5] RabbitMQ definitions"

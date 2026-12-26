@@ -5,7 +5,6 @@ import { Evidence } from './Evidence'
 import { useParams, useLocation, useNavigate, Navigate } from 'react-router-dom'
 import { Alert, App as AntdApp, Badge, Button, Card, Result, Space, Spin, Typography } from 'antd'
 import { PageHeader } from '../../components/PageHeader'
-import dayjs from 'dayjs'
 import { getSession, fireEvent } from '../../api/sessions'
 import { ApiError, post, errText } from '../../api/client'
 import { listReviews, parseIr, type Ir1, type Ir2, type Ir3, type Ir4, type Ir5 } from '../../api/workflow'
@@ -14,7 +13,6 @@ import { useSessionSockets } from '../../hooks/useSessionSockets'
 import { PipelineTimeline, buildTimeline } from '../../components/PipelineTimeline'
 import { stageLabel, statusTag, fmtTime, normalizeStage } from '../../lib/stageLabel'
 import { hasAnyRole, useAuthStore } from '../../stores/authStore'
-import { useProgressStore } from '../../stores/progressStore'
 import { OverviewTab, SessionLogs } from './OverviewTab'
 import { ReviewTab } from './ReviewTab'
 import { approvedParams, SaveProjectMemory } from './ProjectMemory'
@@ -43,12 +41,9 @@ export default function SessionPage() {
   })
   const session = sessionQuery.data
   useSessionSockets(session && session.pipelineStatus !== 'completed' && session.pipelineStatus !== 'failed' ? [session.id] : [])
-  // WS 实时进度叠加（比 10s 轮询快）：时间线/状态徽标先用推送值，HTTP 对账兜底
-  const live = useProgressStore((s) => (id ? s.bySession[id] : undefined))
-  const liveNewer = !!(session && live && live.updatedAt > dayjs(session.updatedAt).valueOf())
-  // WS 暂停推送用契约名 review_gate_*，归一到库中 gate1/gate2（横幅/时间线比对统一口径）
-  const displayStage = normalizeStage(liveNewer ? live.stage : session?.currentStage)
-  const displayStatus = liveNewer ? live.status : session?.pipelineStatus
+  // 推送只触发刷新。审批、恢复与交付操作只认服务端已提交的状态。
+  const displayStage = normalizeStage(session?.currentStage)
+  const displayStatus = session?.pipelineStatus
 
   const reviewsQuery = useQuery({
     queryKey: ['reviews', id],
@@ -56,7 +51,7 @@ export default function SessionPage() {
     enabled: !!id,
   })
 
-  const { snapshots, failed, canRecover, checkedIr4 } = useSessionSnapshots(session, canRetry)
+  const { snapshots, failed, canRecover, checkedIr4, missingIr3 } = useSessionSnapshots(session, canRetry)
   const [ir0, ir1, ir2, ir3, ir4, ir5] = snapshots
 
   const timeline = useMemo(
@@ -90,8 +85,10 @@ export default function SessionPage() {
   const pending = ir2Data?.parameter_reviews ?? []
   const conflicts = pending.filter(item => item.reason === 'conflict').length
   const needsCheck = gate === 'gate2' && ir3Data && !ir4Data && checkedIr4
+  const needsModel = gate === 'gate2' && missingIr3 && ir2?.created_by === 'e1_forward' && checkedIr4 && !ir4Data
   const status = session.pipelineStatus
-  const tag = statusTag(displayStatus ?? status)
+  const recalculating = status === 'paused' && (displayStage === 'A3' || displayStage === 'A4')
+  const tag = statusTag(recalculating ? 'running' : displayStatus ?? status)
   const recovery = canRecover && displayStage === session.currentStage
     ? recoveryCandidate(session, snapshots) : null
   const refresh = async () => {
@@ -102,7 +99,8 @@ export default function SessionPage() {
     if (!id) return
     setRetrying(true)
     try {
-      if (needsCheck) await post('/cad-agent/sessions/' + id + '/revalidate')
+      if (needsModel) await post('/cad-agent/sessions/' + id + '/retry-model', { expected_ir2_version: ir2?.version })
+      else if (needsCheck) await post('/cad-agent/sessions/' + id + '/revalidate')
       else await fireEvent(id, status === 'pending' ? 'START' : 'RETRY')
       message.success('已提交处理，进度将在本页更新')
       await refresh()
@@ -127,9 +125,9 @@ export default function SessionPage() {
         {session.projectName && <Button type="link" size="small" onClick={() => navigate('/sessions?project=' + session.projectId)}>{session.projectName}</Button>}
         <Button size="small" onClick={refresh}>刷新</Button>
       </Space>}>
-        <Badge status={status === 'running' ? 'processing' : gate ? 'warning' : status === 'completed' ? 'success' : status === 'failed' ? 'error' : 'default'} text={tag.text} />
+        <Badge status={status === 'running' || recalculating ? 'processing' : gate ? 'warning' : status === 'completed' ? 'success' : status === 'failed' ? 'error' : 'default'} text={tag.text} />
       </PageHeader>
-      {(section !== 'review' || !gate || needsCheck) && <Card size="small" className="session-strip">
+      {(section !== 'review' || !gate || needsCheck || needsModel) && <Card size="small" className="session-strip">
         {section === 'overview' && <div style={{ overflowX: 'auto' }}><PipelineTimeline nodes={timeline} /></div>}
         <div className="stage-line">
           <Space wrap size={12}>
@@ -139,8 +137,8 @@ export default function SessionPage() {
             <Button type="link" size="small" disabled={!ir4Data} onClick={() => go('report')}>{ir4Data ? ({pass:'校验通过',fail:'校验未通过', incomplete:`${ir4Data.issues.filter(i=>i.severity==='unverified').length} 条待复核`}[ir4Data.overall]) : '校验待生成'}</Button>
           </Space>
           <Space wrap>
-            {(needsCheck || status === 'pending' || status === 'failed') && canRetry &&
-              <Button type="primary" loading={retrying} onClick={resume}>{needsCheck ? '重新校验' : status === 'pending' ? '启动分析' : '重试当前阶段'}</Button>}
+            {(needsModel || needsCheck || status === 'pending' || status === 'failed') && canRetry &&
+              <Button type="primary" loading={retrying} onClick={resume}>{needsModel ? '按当前方案重试建模' : needsCheck ? '重新校验' : status === 'pending' ? '启动分析' : '重试当前阶段'}</Button>}
             {gate==='gate2' && ir3Data && section!=='model' && <Button onClick={() => go('model')}>查看模型</Button>}
             {gate && section !== 'review' && <Button type="primary" onClick={() => go('review')}>
               {gate==='gate1' ? '核对方案与建模策略' : '前往模型审阅'}
@@ -148,11 +146,11 @@ export default function SessionPage() {
             {readyToDeliver && section!=='report' && <Button type="primary" onClick={() => go('report')}>查看交付物</Button>}
             {recovery && <RecoverProgress key={[id, status, recovery.stage, recovery.version].join(':')}
               target={recovery} onRefresh={refresh} />}
-            {status === 'running' && section !== 'logs' && <Button onClick={() => go('logs')}>查看进度</Button>}
+            {(status === 'running' || recalculating) && section !== 'logs' && <Button onClick={() => go('logs')}>查看进度</Button>}
           </Space>
         </div>
       </Card>}
-      {status === 'running' && section==='overview' && <Alert type="info" showIcon
+      {(status === 'running' || recalculating) && section==='overview' && <Alert type="info" showIcon
         message={displayStage === 'A3' || displayStage==='A4'
           ? '正在生成模型和校验结果，完成后请查看三维模型并审阅。'
           : displayStage==='A5' ? '模型已审阅，报告可以下载。候选知识整理完成后可决定是否入库。'
@@ -172,10 +170,10 @@ export default function SessionPage() {
         sessionKbNames={session.kbNames} versions={versions} />}
       {section === 'logs' && <SessionLogs sessionId={session.id} ir1={ir1Data} />}
       {section === 'evidence' && <Evidence ir1={ir1Data} ir2={ir2Data} ir3={ir3Data} ir4={ir4Data} />}
-      {section === 'review' && <ReviewTab sessionId={session.id} gate={gate} paused={!!gate} ir1={ir1Data} ir2={ir2Data} ir3={ir3Data} ir4={ir4Data}
+      {section === 'review' && <ReviewTab key={[session.id, gate, versions.IR2, versions.IR3, versions.IR4].join(':')} sessionId={session.id} gate={gate} paused={!!gate} ir1={ir1Data} ir2={ir2Data} ir3={ir3Data} ir4={ir4Data}
         ir0RawText={ir0RawText} onGoModel={() => go('model')}
         reviews={reviewsQuery.data ?? []} versions={versions} onGoReport={() => go('report')} onDecided={onReview} />}
-      {section === 'report' && <ReportTab key={session.id} sessionId={session.id}
+      {section === 'report' && <ReportTab key={session.id + ':' + versions.IR5} sessionId={session.id}
         ir4={ir4Data} ir4Version={versions.IR4} ir5={ir5Data} ir5Version={versions.IR5}
         ir3={ir3Data} reviews={reviewsQuery.data ?? []} pipelineStatus={status}
         ir2Ready={!!ir2Data} ir2Empty={!!ir2Data && !ir2Data.parameters.length} onDecided={refresh} />}

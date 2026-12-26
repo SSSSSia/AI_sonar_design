@@ -358,7 +358,7 @@ export function reviseIr1(sid: string, body: {
   missing_items: string[]
   reason?: string
 }) {
-  return post<{ ir1_version: number; invalidated: string[]; objectives: number; a2_redispatched: boolean }>(
+  return post<{ ir1_version: number; invalidated: string[]; objectives: number; a1_queued: boolean }>(
     `/cad/sessions/${sid}/irs/IR1/revisions`, body)
 }
 

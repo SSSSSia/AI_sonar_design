@@ -82,7 +82,7 @@ def _read(cur, sid: str, *, entering=False) -> tuple[Initial, dict]:
 
 
 @contextmanager
-def claim_initial(sid: str):
+def claim_initial(sid: str, input_id: str | None = None):
     # 与返工一样，独占连接退出时自动释放。模型、沙箱和 PUT 期间不持有数据库行锁。
     with ir_store._connect() as conn, conn.cursor() as cur:
         conn.autocommit = True
@@ -92,6 +92,8 @@ def claim_initial(sid: str):
             raise rework.Superseded
         with conn.transaction():
             state = _read(cur, sid, entering=True)
+            if input_id is not None and rework._id(input_id) != rework._id(state[0].input_id):
+                raise rework.Superseded
         yield state
 
 

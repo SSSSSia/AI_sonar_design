@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
@@ -546,34 +547,42 @@ class GraphRAGService:
     # PHASE-006 D6-3：Agent 库路由（会话不选库时自主圈定相关知识库，依据留痕 IR1.kb_selection）
     # ------------------------------------------------------------------
     def route_bases(self, queries: list[str]) -> dict[str, Any]:
-        """逐库轻量探测相关度：探测查询逐条在每库范围内检索，命中数 > 0 的库入选。
+        """最多五次有范围的联合检索，按来源统计库命中，最多三个优先库。
 
-        T14.8（审查问题 9c）：修复只探测首条子查询的偏差——各条查询独立计 hit，
-        任一条命中即计入该库（hit 数合并）。返回 kb_selection 契约结构：
-          {mode: "auto", bases: [{kb_id, kb_name, hits, selected}]}
-        全部零命中 → 兜底"全部库"（各库 selected=true + 兜底标注，A-16 如实）。
+        向量近邻无绝对相关性保证。只统计与查询有词面交集的向量命中，
+        不混用向量距离、交叉编码器得分和 RRF 的不同量纲。
+        无路由依据时沿用全部已归库资料的显式兜底。
         """
         from storage import kb_store
 
         bases = kb_store.list_bases()
-        probes = [q for q in (queries or []) if q][:5]  # 探测上限：前 5 条（组合爆炸保护）
-        rows: list[dict[str, Any]] = []
-        for b in bases:
-            hits = 0
-            for probe in probes:
-                try:
-                    r = self.query(probe, kb_ids=[str(b["id"])])
-                    hits += len(r.refs) if r.ok else 0
-                except Exception as exc:
-                    logger.warning("库路由探测失败 base=%s: %s", b["id"], exc)
-            rows.append({"kb_id": str(b["id"]), "kb_name": b["name"], "hits": hits})
-        if not any(r["hits"] > 0 for r in rows):
-            for r in rows:
-                r["selected"] = True
-            return {"mode": "auto", "bases": rows, "fallback_all": True}
-        for r in rows:
-            r["selected"] = r["hits"] > 0
-        return {"mode": "auto", "bases": rows}
+        by_id = {str(b["id"]): {"kb_id": str(b["id"]), "kb_name": b["name"], "hits": 0}
+                 for b in bases}
+        scope = list(by_id)
+        probes = list(dict.fromkeys(q.strip() for q in (queries or []) if q.strip()))[:5]
+        for probe in probes if scope else []:
+            result = self.query(probe, kb_ids=scope)
+            if not result.ok:
+                continue
+            by_source = {(h.get("doc_id"), h.get("location")): h for h in getattr(result, "hits", [])}
+            words = _routing_terms(probe)
+            for ref in result.refs:
+                owner = str(ref.get("kb_id") or (scope[0] if len(scope) == 1 else ""))
+                if owner not in by_id:
+                    continue
+                source = by_source.get((ref.get("doc_id"), ref.get("location")), {})
+                level = getattr(result, "level", "").split("+")[0]
+                if (level in {"vector", "hybrid"} and ref.get("kind") != "graph"
+                        and "bm25" not in source.get("paths", [])
+                        and not words.intersection(_routing_terms(source.get("text", "")))):
+                    continue
+                by_id[owner]["hits"] += 1
+        rows = list(by_id.values())
+        ranked = sorted((r for r in rows if r["hits"]), key=lambda r: -r["hits"])
+        chosen = {r["kb_id"] for r in ranked[:3]}
+        for row in rows:
+            row["selected"] = not chosen or row["kb_id"] in chosen
+        return {"mode": "auto", "bases": rows, **({} if chosen else {"fallback_all": True})}
 
     # ------------------------------------------------------------------
     # 索引构建（T3.2 全管线接管前的手工入口）
@@ -704,6 +713,12 @@ class GraphRAGService:
 
 
 _service: Optional[GraphRAGService] = None
+
+
+def _routing_terms(text: str) -> set[str]:
+    """Chinese bigrams and English terms only. Numbers alone are not routing evidence."""
+    terms = re.findall(r"(?=([\u4e00-\u9fff]{2}))|([a-z]{3,})", (text or "").casefold())
+    return {a or b for a, b in terms} - {"设计", "需要", "要求", "一个", "使用", "采用"}
 
 
 def _normalize_name(s: Any) -> str:

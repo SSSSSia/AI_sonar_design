@@ -101,10 +101,12 @@ class Client:
                 f.write(chunk)
         return dest_path
 
-    def post_message(self, tune_id: str, text: str, selection: dict | None = None) -> dict:
+    def post_message(self, tune_id: str, text: str, selection: dict | None = None, *,
+                     expected_ir3_version: int) -> dict:
         return self._request("POST", f"/api/v1/cad-agent/tune/{tune_id}/messages",
                              headers=self._headers(),
-                             body={"text": text, "selection": selection or None})
+                             body={"text": text, "selection": selection or None,
+                                   "expected_ir3_version": expected_ir3_version})
 
     def get_round(self, tune_id: str, round_no: int) -> dict:
         return self._request("GET", f"/api/v1/cad-agent/tune/{tune_id}/rounds/{round_no}",
@@ -139,10 +141,10 @@ class Client:
                              headers=headers, raw_body=body)
 
     def upload_manual(self, tune_id: str, step_path: str,
-                      fcstd_path: str | None = None) -> dict:
+                      fcstd_path: str | None = None, *, expected_ir3_version: int) -> dict:
         """手动上传：设计师在视口直接调整后回流为 IR3 新版本（服务端建 manual 轮次承接）。"""
         boundary = "----SonarCADLinkBoundary7d1a2c"
-        parts: list[bytes] = []
+        parts: list[bytes] = [_form_field(b"expected_ir3_version", str(expected_ir3_version), boundary)]
         parts.append(_form_file(b"step_file", step_path, boundary))
         if fcstd_path:
             parts.append(_form_file(b"fcstd_file", fcstd_path, boundary))

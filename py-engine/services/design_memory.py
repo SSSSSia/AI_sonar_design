@@ -91,7 +91,7 @@ def _scope_check(ref: dict, ir2: dict) -> dict:
         required.add("frequency_hz")
     # Device name alone does not establish pressure hull applicability.
     # Missing depth never hides a reference, it only disables the shortcut.
-    if ref["key"] in {"hull_length", "hull_radius"}:
+    if ref["key"] in {"hull_length", "hull_radius", "speed"}:
         required.add("depth_m")
     changed = []
     for key in sorted(required):
@@ -143,7 +143,7 @@ def record_selection(ir0: dict, ir1: dict) -> dict:
     refs = _refs(ir0)
     if not refs:
         return ir1
-    validate_ir("IR0", ir0)
+    validate_ir("IR0", {k: v for k, v in ir0.items() if k != "_user_revision"})
     return validate_ir("IR1", {**ir1, "memory_refs": refs})
 
 
@@ -158,7 +158,9 @@ def _review(ref: dict, ir2: dict) -> dict:
     rows = [r for r in ir2["parameters"] if _symbol(r) == symbol]
     if len(rows) > 1 or any(_symbol(r) == symbol for r in ir2.get("parameter_reviews", [])):
         return {**ref, "status": "pending"}
-    allow_suggestion = ref.get("scope_check", {}).get("state") == "matched"
+    # No temperature, salinity or medium in today's condition contract. A previous
+    # sound speed can be compared but must never be offered as a reusable default.
+    allow_suggestion = ref["key"] != "speed" and ref.get("scope_check", {}).get("state") == "matched"
     if not rows:
         return {**ref, "status": "suggest" if allow_suggestion else "pending"}
     row = rows[0]

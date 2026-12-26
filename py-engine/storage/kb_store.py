@@ -71,10 +71,20 @@ def update_document(doc_id: str, **fields: Any) -> None:
 
 
 def delete_document(doc_id: str) -> bool:
-    """删除档案（chunks/extractions 由 ON DELETE CASCADE 级联）。返回是否存在。"""
+    """文档、级联删除和清理清单同一事务。外部清理必须在该事务提交后执行。"""
+    from storage import kb_cleanup
+
     with _connect() as conn, conn.cursor() as cur:
-        cur.execute("DELETE FROM kb_documents WHERE doc_id = %s RETURNING doc_id", (doc_id,))
-        return cur.fetchone() is not None
+        kb_cleanup.lock(cur, doc_id, transaction=True)
+        cur.execute("""DELETE FROM kb_documents WHERE doc_id = %s
+                       RETURNING doc_id, filename, bucket, object_key""", (doc_id,))
+        row = cur.fetchone()
+        if not row:
+            return False
+        cur.execute("""INSERT INTO kb_document_cleanup (doc_id, bucket, object_key, remaining)
+                       VALUES (%s, %s, %s, %s)""",
+                    (doc_id, row["bucket"], kb_cleanup.actual_key(row), json.dumps(kb_cleanup.STEPS)))
+        return True
 
 
 def doc_stats() -> dict[str, Any]:

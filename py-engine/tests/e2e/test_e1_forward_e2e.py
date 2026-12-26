@@ -56,8 +56,7 @@ def _login() -> str:
 
 
 def _h(token: str) -> dict:
-    return {"Authorization": f"Bearer {token}",
-            "X-User-Id": "t122-e2e-admin", "X-User-Roles": "admin"}
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _wait_session(token: str, status: str, stage: str, timeout_s: float = 240.0) -> dict:
@@ -135,7 +134,7 @@ def env():
         "design_document": "# 拖曳阵方案\n\n正文。",
         "parameters": [{
             "id": "P-901", "name": "基段长度", "value": 100, "unit": "mm",
-            "source_type": "estimated", "source_ref": "任务书",
+            "source_type": "estimated", "source_ref": "IR1.objectives",
             "derivation": "基段长度 len=100 mm，按任务书取中值",
             "confidence": "medium", "trace_id": "t-e1f-901",
         }],
@@ -165,7 +164,8 @@ def env():
             cli = object_store._get_client()
             names = [o.object_name for o in cli.list_objects(bucket, prefix=f"{SID}/", recursive=True)]
             if names:
-                for e in cli.remove_objects(bucket, names):
+                from minio.deleteobjects import DeleteObject
+                for e in cli.remove_objects(bucket, (DeleteObject(n) for n in names)):
                     pass
         except Exception:
             pass
@@ -182,8 +182,8 @@ def test_e1_forward_full_loop(env):
     from storage import ir_store
 
     # ① 正向更新 P-901：100 → 140
-    r = httpx.post(f"{PYAPI}/api/v1/cad-agent/sessions/{SID}/parameters/P-901/update",
-                   headers=_h(token), json={"value": 140, "reason": "任务书修订（e2e）"}, timeout=20)
+    r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/sessions/{SID}/parameters/P-901/update",
+                   headers=_h(token), json={"expected_ir2_version":1,"expected_ir3_version":1,"value": 140, "reason": "任务书修订（e2e）"}, timeout=20)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["ir2_version"] == 2 and body["depth"] == 1 and body["a3_redispatched"] is True
@@ -198,16 +198,12 @@ def test_e1_forward_full_loop(env):
     assert "修订记录（E1 正向参数更新）" in ir2_v2["design_document"]
 
     # ③ A3 重新建模（mock LLM）→ A4 重算 → 自动重挂 gate2
-    # 韧性：套跑环境偶发 worker→host mock 瞬态拒连（2026-10-06 套跑实测一次，独立复跑即绿）；
-    # a3 失败时 FAIL 事件被 paused 态拒绝（409）→ 会话停在 paused@A3——同参重发一次即可 redrive。
-    try:
-        _wait_session(token, "paused", "gate2", timeout_s=240)
-    except AssertionError:
-        r2 = httpx.post(f"{PYAPI}/api/v1/cad-agent/sessions/{SID}/parameters/P-901/update",
-                        headers=_h(token), json={"value": 140, "reason": "redrive（瞬态重试）"}, timeout=20)
-        assert r2.status_code == 200, f"redrive 失败: {r2.text}"
-        _wait_session(token, "paused", "gate2", timeout_s=240)
-    assert ir_store.get_latest_version(SID, "IR3") >= 2  # A3 产出新 IR3
+    # 消息由持久化队列负责重试，不能以重放一笔人工修改来重试派发。
+    _wait_session(token, "paused", "gate2", timeout_s=240)
+    assert ir_store.get_latest_version(SID, "IR2") == 2
+    model_version = ir_store.get_latest_version(SID, "IR3")
+    report_version = ir_store.get_latest_version(SID, "IR4")
+    assert model_version >= 2 and report_version > 0
     assert ir_store.get_latest_snapshot(SID, "IR4") is not None  # A4 重算落 IR4
 
     # ④ 传播深度留痕（V16）
@@ -217,6 +213,7 @@ def test_e1_forward_full_loop(env):
 
     # ⑤ 审阅关②批准（复审）→ A5 → completed（E1 正向闭环终点）
     r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{SID}/reviews/gate2",
-                   headers=_h(token), json={"decision": "approved"}, timeout=15)
+                   headers=_h(token), json={"decision": "approved", "expectedSnapshotVersion": model_version,
+                                            "expectedIr4Version": report_version}, timeout=15)
     assert r.status_code == 200, r.text
     _wait_session(token, "completed", "A5", timeout_s=240)

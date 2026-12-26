@@ -23,7 +23,7 @@ def client():
 def patched(monkeypatch):
     """API 依赖面全 fake：会话/IR2/派发/链深。"""
     from api import cad_agent as api_mod
-    from storage import ir_store, param_update_store
+    from storage import ir_store, cad_revision
 
     state = {
         "session": {"id": "s-1", "pipeline_status": "paused", "current_stage": "gate2"},
@@ -39,41 +39,19 @@ def patched(monkeypatch):
     monkeypatch.setattr(ir_store, "get_session", lambda sid: state["session"])
     monkeypatch.setattr(ir_store, "get_latest_snapshot",
                         lambda sid, t: state["ir2"] if t == "IR2" else None)
-    monkeypatch.setattr(ir_store, "save_snapshot",
-                        lambda sid, t, c, created_by: state["saved"].append((t, c)) or 2)
-    monkeypatch.setattr(ir_store, "mark_invalidated",
-                        lambda sid, types: state["invalidated"].extend(types) or types)
-
-    class _Store:
-        @staticmethod
-        def next_depth_or_raise(sid):
-            d = state["depth"] + 1
-            if d > param_update_store.MAX_PROPAGATION_DEPTH:
-                raise ValueError("已达最大传播深度（3）")
-            return d
-
-        @staticmethod
-        def record(sid, pid, old, new, unit, reason, depth, ir2v, user, origin="user_forward"):
-            state["depth"] = depth
-            return {"id": "u-1", "depth": depth}
-
-    monkeypatch.setattr(param_update_store, "next_depth_or_raise", _Store.next_depth_or_raise)
-    monkeypatch.setattr(param_update_store, "record", _Store.record)
-
-    class _A3:
-        @staticmethod
-        def delay(sid):
-            state["dispatched"].append(("a3", sid))
-
-    import worker.tasks as tasks_mod
-
-    monkeypatch.setattr(tasks_mod, "a3_task", _A3)
+    def commit(sid, v2, v3, content, user, changes):
+        assert (v2, v3) == (1, 1)
+        state["invalidated"] = ["IR3", "IR4", "IR5"]
+        state["dispatched"].append(("a3", sid))
+        state["saved"].append(("IR2", content))
+        return 2, state["invalidated"]
+    monkeypatch.setattr(cad_revision, "commit_parameters", commit)
     return state
 
 
 def test_update_happy_path(client, patched):
     r = client.post("/api/v1/cad-agent/sessions/s-1/parameters/P-001/update", headers=ADMIN,
-                    json={"value": 140, "reason": "任务书修订"})
+                    json={"expected_ir2_version": 1, "expected_ir3_version": 1, "value": 140, "reason": "任务书修订"})
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["ir2_version"] == 2 and body["depth"] == 1 and body["a3_redispatched"] is True
@@ -89,31 +67,27 @@ def test_update_happy_path(client, patched):
 def test_update_requires_gate2_pause(client, patched, monkeypatch):
     patched["session"] = {"id": "s-1", "pipeline_status": "completed", "current_stage": "A5"}
     r = client.post("/api/v1/cad-agent/sessions/s-1/parameters/P-001/update", headers=ADMIN,
-                    json={"value": 140})
+                    json={"expected_ir2_version": 1, "expected_ir3_version": 1, "value": 140})
     assert r.status_code == 409 and "审阅关②" in r.json()["detail"]
     patched["session"] = {"id": "s-1", "pipeline_status": "paused", "current_stage": "gate1"}
     r = client.post("/api/v1/cad-agent/sessions/s-1/parameters/P-001/update", headers=ADMIN,
-                    json={"value": 140})
+                    json={"expected_ir2_version": 1, "expected_ir3_version": 1, "value": 140})
     assert r.status_code == 409
 
 
 def test_update_param_missing_and_bad_value(client, patched):
     r = client.post("/api/v1/cad-agent/sessions/s-1/parameters/P-999/update", headers=ADMIN,
-                    json={"value": 140})
+                    json={"expected_ir2_version": 1, "expected_ir3_version": 1, "value": 140})
     assert r.status_code == 404
     r = client.post("/api/v1/cad-agent/sessions/s-1/parameters/P-001/update", headers=ADMIN,
-                    json={"value": -5})
+                    json={"expected_ir2_version": 1, "expected_ir3_version": 1, "value": -5})
     assert r.status_code == 400
 
 
-def test_depth_cap_rejected(client, patched):
-    patched["depth"] = 3  # 链已满
-    r = client.post("/api/v1/cad-agent/sessions/s-1/parameters/P-001/update", headers=ADMIN,
-                    json={"value": 140})
-    assert r.status_code == 409 and "最大传播深度" in r.json()["detail"]
+def test_depth_cap_distinguishes_manual_roots_and_recursive_steps():
+    from storage.param_update_store import next_depth_or_raise
 
-
-def test_depth_cap_constant():
-    from storage.param_update_store import MAX_PROPAGATION_DEPTH
-
-    assert MAX_PROPAGATION_DEPTH == 3  # 系统实施方案 Max Depth=3（行为由 patched API 测试覆盖）
+    assert [next_depth_or_raise() for _ in range(5)] == [1] * 5
+    assert next_depth_or_raise(parent_depth=2) == 3
+    with pytest.raises(ValueError, match="最大传播深度"):
+        next_depth_or_raise(parent_depth=3)

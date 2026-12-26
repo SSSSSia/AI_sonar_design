@@ -11,6 +11,10 @@ spring:
     driver-class-name: org.postgresql.Driver
 
   rabbitmq:
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
     host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_AMQP_PORT:5672}
     username: ${RABBITMQ_DEFAULT_USER:sonarcad}

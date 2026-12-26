@@ -1,13 +1,8 @@
 # -*- coding: utf-8 -*-
-"""CadQuery 沙箱执行器（T1.5，宪法 §10.3 / A-15）。
+"""CadQuery 执行器。trusted-local 只适用于受信演示，拥有当前用户的文件和网络权限。
 
-v2 强制改造点（旧 executor 是进程内 exec，不符合宪法，已弃用其执行方式）：
-- **子进程**：生成脚本在独立 python 进程中运行，主进程永不 import 用户代码；
-- **独立工作目录**：每次执行新建临时目录，STEP 只可能落在其中；
-- **执行时限**：硬超时杀进程（A-13 有界）；
-- 命名空间预置与旧版一致（cq/math/os/Color/OUTPUT_DIR 等），脚本无需 import 即可运行。
-
-子进程入口是本模块的 run_in_subprocess()；真正执行体在 _child_main()（同文件，python -c 调起）。
+生产设置 SONAR_CAD_SANDBOX=container，SONAR_CAD_IMAGE 指向预装 python3 和
+CadQuery 的本机 Linux 镜像。启动失败一律拒绝，不会切换至宿主解释器。
 """
 
 from __future__ import annotations
@@ -15,10 +10,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from cad_engine.execution import ExecutionError, execute, validated_steps
 
 logger = logging.getLogger("sonarcad.sandbox")
 
@@ -78,7 +74,7 @@ def _child_main(script_path, output_dir):
                 results["error"] = "执行完成但未生成 STEP（缺少 assy.save 导出或 assy/result 变量）"
     except Exception as e:
         results["error"] = f"{type(e).__name__}: {e}"
-    print("__SANDBOX_RESULT__" + json.dumps(results, ensure_ascii=False))
+    print("\n__SANDBOX_RESULT__" + json.dumps(results, ensure_ascii=True))
 
 
 if __name__ == "__main__":
@@ -99,48 +95,32 @@ def _execution_env() -> dict[str, str]:
 
 
 def run_in_subprocess(code: str, time_limit_s: int = DEFAULT_TIME_LIMIT_S) -> dict:
-    """在隔离子进程中执行生成脚本。
+    """运行受信本地示例或隔离容器。输出只接受本次目录内的普通 STEP 文件。
 
     返回 {"ok": bool, "step_files": [Path...], "error": str, "workdir": Path, "auto_exported": bool}。
     超时/崩溃如实返回 error（A-13/A-16），不抛出——由调用方决定修复或失败。
     """
-    workdir = Path(tempfile.mkdtemp(prefix="sonarcad_sandbox_"))
+    workdir = Path(tempfile.mkdtemp(prefix="sonarcad_sandbox_")).resolve()
     script_path = workdir / "generated_script.py"
     output_dir = workdir / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
-    script_path.write_text(code, encoding="utf-8")
-
     try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _PRELUDE, str(script_path), str(output_dir)],
-            cwd=str(workdir),
-            env=_execution_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=time_limit_s,
-        )
-    except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "step_files": [],
-            "error": f"执行超时（>{time_limit_s}s），已强制终止",
-            "workdir": workdir,
-            "auto_exported": False,
-        }
-
-    marker = "__SANDBOX_RESULT__"
-    result: dict = {"ok": False, "step_files": [], "error": "", "auto_exported": False}
-    for line in (proc.stdout or "").splitlines():
-        if line.startswith(marker):
-            result = json.loads(line[len(marker):])
-            break
-    if not result["ok"] and not result["error"]:
-        # 子进程本身崩溃（如 import 失败/OOM）：stderr 尾部即根因
-        tail = (proc.stderr or "").strip().splitlines()
-        result["error"] = tail[-1] if tail else f"子进程退出码 {proc.returncode}"
-
-    result["step_files"] = [Path(f) for f in result.get("step_files", [])]
-    result["workdir"] = workdir
-    return result
+        script_path.write_text(code, encoding="utf-8")
+        mode = os.getenv("SONAR_CAD_SANDBOX", "trusted-local").strip().lower()
+        console = execute(mode, script_path, output_dir, sys.executable, _PRELUDE, _execution_env(),
+                          min(time_limit_s, DEFAULT_TIME_LIMIT_S))
+        marker = "__SANDBOX_RESULT__"
+        lines = [line[len(marker):] for line in console.splitlines() if line.startswith(marker)]
+        if len(lines) != 1:
+            raise ExecutionError("CAD 执行器返回的结果缺失或重复")
+        result = json.loads(lines[0])
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            msg = result.get("error") if isinstance(result, dict) else None
+            raise ExecutionError(str(msg or "CAD 脚本未成功执行")[:500])
+        files = validated_steps(mode, output_dir, result.get("step_files"))
+        return {"ok": True, "step_files": files, "error": "", "workdir": workdir,
+                "auto_exported": result.get("auto_exported") is True}
+    except (ExecutionError, OSError, ValueError, RecursionError) as exc:
+        error = str(exc) if isinstance(exc, ExecutionError) else "CAD 执行器启动失败或结果格式异常"
+        return {"ok": False, "step_files": [], "error": error, "workdir": workdir,
+                "auto_exported": False}

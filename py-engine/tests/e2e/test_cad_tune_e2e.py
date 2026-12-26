@@ -73,16 +73,14 @@ def _login() -> str:
 
 
 def _h(token: str) -> dict:
-    """网关 JWT + py-engine 信任头（直连 8090 时 authz 要求；经网关会被覆盖，无害）。"""
-    return {"Authorization": f"Bearer {token}",
-            "X-User-Id": "t87-e2e-admin", "X-User-Roles": "admin"}
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _wait_round(token: str, tune_id: str, round_no: int, statuses: tuple[str, ...],
                 timeout_s: float = 120.0) -> dict:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        r = httpx.get(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/rounds/{round_no}",
+        r = httpx.get(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/rounds/{round_no}",
                       headers=_h(token), timeout=10)
         if r.status_code == 200 and r.json().get("status") in statuses:
             return r.json()
@@ -186,7 +184,8 @@ def env():
             cli = object_store._get_client()
             names = [o.object_name for o in cli.list_objects(bucket, prefix=f"{SID}/", recursive=True)]
             if names:
-                for e in cli.remove_objects(bucket, names):
+                from minio.deleteobjects import DeleteObject
+                for e in cli.remove_objects(bucket, (DeleteObject(n) for n in names)):
                     pass
         except Exception:
             pass
@@ -207,21 +206,21 @@ def test_cad_tune_full_flow(env):
     token = _login()
 
     # ① 建微调会话
-    r = httpx.post(f"{PYAPI}/api/v1/cad-agent/sessions/{sid}/tune", headers=_h(token), timeout=15)
+    r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/sessions/{sid}/tune", headers=_h(token), timeout=15)
     assert r.status_code == 200, r.text
     tune = r.json()
     tune_id = tune["id"]
     assert tune["status"] == "active" and tune["baseline_ir_version"] == base_v
 
     # ② 插件拉取模型上下文（预签名 URL 可下载真实 STEP）
-    ctx = httpx.get(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/context", headers=_h(token), timeout=15).json()
+    ctx = httpx.get(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/context", headers=_h(token), timeout=15).json()
     assert ctx["version"] == base_v
     step_bytes = httpx.get(ctx["step_url"], timeout=60).content
     assert step_bytes.startswith(b"ISO-10303-21")
 
     # ③ 设计人员消息 → Runner 起轮
-    r = httpx.post(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/messages", headers=_h(token),
-                   json={"text": "在底座上加一圈法兰环", "selection": {"kind": "Face", "area_mm2": 2000.0}},
+    r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/messages", headers=_h(token),
+                   json={"expected_ir3_version": base_v, "text": "在底座上加一圈法兰环", "selection": {"kind": "Face", "area_mm2": 2000.0}},
                    timeout=15)
     assert r.status_code == 200, r.text
     round_no = r.json()["round_no"]
@@ -230,7 +229,7 @@ def test_cad_tune_full_flow(env):
     deadline = time.time() + 90
     calls = []
     while time.time() < deadline and not calls:
-        resp = httpx.get(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/tool-calls",
+        resp = httpx.get(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/tool-calls",
                          params={"cursor": 0, "wait": 10}, headers=_h(token), timeout=30).json()
         calls = resp.get("calls", [])
     assert calls, "90s 内未收到工具调用（AgentLoop/mock LLM 链路断）"
@@ -238,7 +237,7 @@ def test_cad_tune_full_flow(env):
     assert call["name"] == "execute_edit_code"
     assert "safe_fuse" in call["args"]["code"]
 
-    r = httpx.post(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/tool-calls/{call['call_id']}/result",
+    r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/tool-calls/{call['call_id']}/result",
                    headers=_h(token),
                    json={"ok": True, "quality": {"status": "pass"}, "doc_summary": "bbox 100x60x30 (e2e fake plugin)"},
                    timeout=15)
@@ -250,10 +249,11 @@ def test_cad_tune_full_flow(env):
     assert rnd["script"] and "safe_fuse" in rnd["script"]
 
     # ⑥ 上传真实微调 STEP（cadquery 生成：底座+圆环）→ IR3 v2 实测提取
+    prior_report = ir_store.get_latest_version(sid, "IR4")
     tuned_path = str(Path(tempfile.gettempdir()) / "t87_tuned.step")
     _build_step(tuned_path, outer_r=30.0)
     files = {"step_file": ("tuned.step", Path(tuned_path).read_bytes())}
-    r = httpx.post(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/versions", headers=_h(token),
+    r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/versions", headers=_h(token),
                    data={"round_no": str(round_no)}, files=files, timeout=180)
     assert r.status_code == 200, r.text
     up = r.json()
@@ -266,18 +266,33 @@ def test_cad_tune_full_flow(env):
     assert "CAD 微调 r1" in ir3["cadquery_script"] and "t87 baseline" in ir3["cadquery_script"]
     assert len(ir3["features"]) >= 1, "真实 STEP 实测应提取出特征"
     # 轮次回填
-    rnd = httpx.get(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/rounds/{round_no}",
+    rnd = httpx.get(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/rounds/{round_no}",
                     headers=_h(token), timeout=10).json()
     assert rnd["status"] == "done" and rnd["result_ir3_version"] == up["ir_version"]
 
     # ⑦ finalize → gate2 批准冻结（review 绑定微调版本快照，D8-3）
-    r = httpx.post(f"{PYAPI}/api/v1/cad-agent/tune/{tune_id}/finalize", headers=_h(token),
+    r = httpx.post(f"{GATEWAY}/api/v1/cad-agent/tune/{tune_id}/finalize", headers=_h(token),
                    json={"note": "e2e 定稿"}, timeout=15)
     assert r.status_code == 200 and r.json()["status"] == "finalized"
 
+    # 定稿后先等待 A4 复验完成。不能拿微调前的旧报告批准当前模型。
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        state = httpx.get(f"{GATEWAY}/api/v1/workflow/sessions/{sid}", headers=_h(token), timeout=10)
+        assert state.status_code == 200, state.text
+        session = state.json()["data"]
+        if (session["pipelineStatus"], session["currentStage"]) == ("paused", "gate2"):
+            report_version = ir_store.get_latest_version(sid, "IR4")
+            assert report_version > prior_report, "微调后没有有效的新校验报告"
+            break
+        assert session["pipelineStatus"] != "failed", "微调后复验失败"
+        time.sleep(1)
+    else:
+        raise AssertionError("等待微调后 A4 复验超时")
     latest_snapshot_id = ir_store.get_latest_snapshot_id(sid, "IR3")
     r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/reviews/gate2", headers=_h(token),
-                   json={"decision": "approved", "annotations": []}, timeout=15)
+                   json={"decision": "approved", "annotations": [], "expectedSnapshotVersion": up["ir_version"],
+                         "expectedIr4Version": report_version}, timeout=15)
     assert r.status_code == 200, r.text
     reviews = httpx.get(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/reviews", headers=_h(token), timeout=15).json()["data"]
     gate2 = [x for x in reviews if x["gate"] == "gate2"]

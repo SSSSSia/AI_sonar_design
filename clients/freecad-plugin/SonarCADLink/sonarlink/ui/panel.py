@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import tempfile
 import traceback
+from pathlib import Path
 
 import FreeCAD
 import FreeCADGui
@@ -74,6 +75,8 @@ class BackendWorker(QtCore.QThread):
                 self.msleep(2000)
                 continue
             for call in resp.get("calls", []):
+                if self._stop or tune_id != self._tune_id:
+                    break
                 self._cursor = max(self._cursor, call["call_id"])
                 import threading
 
@@ -81,7 +84,7 @@ class BackendWorker(QtCore.QThread):
                 event = threading.Event()
                 with self._lock:
                     self._pending[call["call_id"]] = (result, event)
-                self.toolCallReceived.emit(call)
+                self.toolCallReceived.emit({**call, "tune_id": tune_id})
                 if not event.wait(timeout=240):  # 主线程卡死/未响应的兜底（服务端另有 180s 超时）
                     with self._lock:
                         self._pending.pop(call["call_id"], None)
@@ -358,7 +361,11 @@ class AgentPanel(QtWidgets.QDockWidget):
         except PlatformError as exc:
             QtWidgets.QMessageBox.warning(self, "打开微调失败", exc.detail)
             return False
-        self._worker.set_tune(self._tune_id)
+        self._latest_version = None  # 未确认替换视口前禁止将上一会话模型提交到新会话。
+        self._round_timer.stop()
+        self._round_no = None
+        # 只轮询本窗口提交的轮次，接入旧微调不能重放上一位使用者的工具调用。
+        self._worker.set_tune(None)
         self._update_tune_status("微调进行中")
         return True
 
@@ -382,12 +389,21 @@ class AgentPanel(QtWidgets.QDockWidget):
         except PlatformError as exc:
             QtWidgets.QMessageBox.warning(self, "拉取失败", exc.detail)
             return False
-        import os
+        import hashlib
 
-        dest = os.path.join(tempfile.gettempdir(), ctx.get("filename") or "model.step")
         try:
-            self._client.download_to(ctx["step_url"], dest)
-            doc_name = executor.import_step(dest)
+            with tempfile.TemporaryDirectory(prefix="sonarlink-") as folder:
+                dest = Path(folder) / "model.step"
+                self._client.download_to(ctx["step_url"], str(dest))
+                if ctx.get("sha256"):
+                    with dest.open("rb") as step:
+                        digest = hashlib.sha256()
+                        for chunk in iter(lambda: step.read(65536), b""):
+                            digest.update(chunk)
+                    if digest.hexdigest() != ctx["sha256"].lower():
+                        raise ValueError("模型校验值与平台登记不一致，请重试。")
+                self._latest_version = None
+                doc_name = executor.import_step(str(dest))
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "载入模型失败", f"{type(exc).__name__}: {exc}")
             return False
@@ -405,18 +421,23 @@ class AgentPanel(QtWidgets.QDockWidget):
         text = self.input.toPlainText().strip()
         if not text or not self._tune_id:
             return
-        self.input.clear()
+        if not self._latest_version or getattr(FreeCAD.ActiveDocument, "Name", "") != "SonarModel":
+            self._append_note("请先拉取当前微调模型，并切回对应文档。")
+            return
         selection = executor.selection_context()
         sel_note = ""
         if selection:
             sel_note = f"\n（已附点选上下文：{selection.get('elements', [])}）"
         try:
-            rnd = self._client.post_message(self._tune_id, text, selection)
+            rnd = self._client.post_message(self._tune_id, text, selection,
+                                            expected_ir3_version=self._latest_version)
+            self.input.clear()
         except PlatformError as exc:
             self._append_note(f"发送失败：{exc.detail}")
             return
         self._append_md(text + sel_note, "user")
         self._round_no = rnd["round_no"]
+        self._worker.set_tune(self._tune_id)
         self._rendered_tools = 0
         self._round_timer.start()
         self._update_tune_status(f"r{self._round_no} 思考中…")
@@ -443,6 +464,7 @@ class AgentPanel(QtWidgets.QDockWidget):
         status = rnd.get("status")
         if status == "running":
             return
+        self._worker.set_tune(None)
         self._round_timer.stop()
         runner = (trace.get("runner") or {})
         summary = runner.get("summary") or rnd.get("error") or ""
@@ -458,8 +480,9 @@ class AgentPanel(QtWidgets.QDockWidget):
         """导出 STEP/FCStd 并上传（主线程导出，上传同步执行——v1 从简）。"""
         self._update_tune_status("导出上传中…")
         try:
-            step_path, fcstd_path = self._export_current(f"r{round_no}")
-            resp = self._client.upload_version(self._tune_id, round_no, step_path, fcstd_path)
+            with tempfile.TemporaryDirectory(prefix="sonarlink-") as folder:
+                step_path, fcstd_path = self._export_current(folder)
+                resp = self._client.upload_version(self._tune_id, round_no, step_path, fcstd_path)
             version = resp.get("ir_version")
             if version:
                 self._latest_version = int(version)
@@ -472,21 +495,21 @@ class AgentPanel(QtWidgets.QDockWidget):
             self._append_note(f"导出/上传异常：{type(exc).__name__}: {exc}")
             self._update_tune_status("上传异常")
 
-    def _export_current(self, tag: str) -> tuple[str, str]:
+    def _export_current(self, folder: str) -> tuple[str, str]:
         import Import
 
         doc = FreeCAD.ActiveDocument
-        if doc is None:
-            raise RuntimeError("没有活动文档")
+        if not self._latest_version or getattr(doc, "Name", "") != "SonarModel":
+            raise RuntimeError("请先拉取本次微调模型，并切回对应文档。")
         # 导出对象：优先 cq_show 的 "Edit" 对象，否则主实体宿主对象
         targets = doc.getObjectsByLabel("Edit")
         if not targets:
-            shape = executor.main_model_shape(doc)
-            targets = [o for o in doc.Objects if getattr(o, "Shape", None) is shape]
+            host = executor._main_host_object(doc)
+            targets = [host] if host is not None else []
         if not targets:
             raise RuntimeError("文档中没有可导出的形体")
-        step_path = tempfile.gettempdir() + f"/sonarlink_{tag}.step"
-        fcstd_path = tempfile.gettempdir() + f"/sonarlink_{tag}.FCStd"
+        step_path = str(Path(folder) / "model.step")
+        fcstd_path = str(Path(folder) / "model.FCStd")
         Import.export(targets, step_path)
         doc.saveCopy(fcstd_path)
         return step_path, fcstd_path
@@ -504,8 +527,10 @@ class AgentPanel(QtWidgets.QDockWidget):
             return
         self._update_tune_status("导出上传中…")
         try:
-            step_path, fcstd_path = self._export_current("manual")
-            resp = self._client.upload_manual(self._tune_id, step_path, fcstd_path)
+            with tempfile.TemporaryDirectory(prefix="sonarlink-") as folder:
+                step_path, fcstd_path = self._export_current(folder)
+                resp = self._client.upload_manual(self._tune_id, step_path, fcstd_path,
+                                                  expected_ir3_version=self._latest_version)
             version = resp.get("ir_version")
             if version:
                 self._latest_version = int(version)
@@ -522,6 +547,10 @@ class AgentPanel(QtWidgets.QDockWidget):
     # 工具调用（主线程执行 FreeCAD API）
     # ------------------------------------------------------------------
     def _on_tool_call(self, call: dict) -> None:
+        if (call.get("tune_id") != self._tune_id or call.get("round_no") != self._round_no
+                or not self._latest_version or getattr(FreeCAD.ActiveDocument, "Name", "") != "SonarModel"):
+            self._worker.submit_result(call["call_id"], {"ok": False, "error": "微调轮次或活动文档已切换"})
+            return
         if call.get("name") != "execute_edit_code":
             self._worker.submit_result(call["call_id"], {"ok": False, "error": f"未知工具 {call.get('name')}"})
             return
@@ -551,6 +580,11 @@ class AgentPanel(QtWidgets.QDockWidget):
             return
         try:
             self._client.finalize(self._tune_id, note="插件定稿")
+            self._worker.set_tune(None)
+            self._round_timer.stop()
+            self._round_no = None
+            self._tune_id = None
+            self._latest_version = None
             self._update_tune_status("已定稿（等待审阅关②）")
             self._append_note("微调会话已定稿：审阅关②将审阅最新版本。")
         except PlatformError as exc:

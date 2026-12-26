@@ -37,11 +37,25 @@ class NotifyIntegrationTest {
     @Autowired
     TestRestTemplate rest;
 
-    static final String SECRET = "test-secret-notify";
+    @org.springframework.boot.test.mock.mockito.MockBean
+    org.springframework.jdbc.core.JdbcTemplate visibility;
+
+    @org.springframework.boot.test.mock.mockito.MockBean
+    com.sonarcad.notify.store.NotificationMapper notifications;
+
+    @org.junit.jupiter.api.BeforeEach
+    void grantFixtureOnly() {
+        org.mockito.Mockito.when(visibility.queryForObject(
+                "SELECT can_read_design(?::uuid,?::text)", Boolean.class, "user-1", "sess-it-1"))
+                .thenReturn(true);
+    }
+
+    static final String SECRET = "test-secret-notify-for-hs512-only-0123456789abcdef0123456789abcdef";
 
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry registry) {
         registry.add("jwt.secret", () -> SECRET);
+        registry.add("SONAR_INTERNAL_TOKEN", () -> "test-alert-token");
     }
 
     // ---- helpers ----
@@ -102,6 +116,16 @@ class NotifyIntegrationTest {
     }
 
     @org.junit.jupiter.api.Test
+    void wsRejectsValidTokenFromUnrelatedProject(@org.springframework.boot.test.web.server.LocalServerPort int port) throws Exception {
+        String url = wsUrl(port, "unrelated-session", makeJwt());
+        var future = http().newWebSocketBuilder().buildAsync(URI.create(url),new Listener());
+        var failure = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                () -> future.get(5, TimeUnit.SECONDS));
+        assertThat(failure.getCause()).isInstanceOf(java.net.http.WebSocketHandshakeException.class);
+        assertThat(((java.net.http.WebSocketHandshakeException)failure.getCause()).getResponse().statusCode()).isEqualTo(403);
+    }
+
+    @Test
     void wsConnectWithoutTokenIsRejected(@org.springframework.boot.test.web.server.LocalServerPort int port) {
         CompletableFuture<WebSocket> f = http().newWebSocketBuilder()
                 .buildAsync(URI.create(wsUrl(port, "sess-x", null)), new Listener());
@@ -198,7 +222,7 @@ class NotifyIntegrationTest {
     void alertWebhookAcceptedAndBroadcast(@org.springframework.boot.test.web.server.LocalServerPort int port) throws Exception {
         Listener listener = new Listener();
         WebSocket ws = http().newWebSocketBuilder()
-                .buildAsync(URI.create(wsUrl(port, "any-session-does-not-matter", makeJwt())), listener)
+                .buildAsync(URI.create(wsUrl(port, "sess-it-1", makeJwt())), listener)
                 .get(5, TimeUnit.SECONDS);
         listener.open.get(5, TimeUnit.SECONDS);
 
@@ -222,7 +246,7 @@ class NotifyIntegrationTest {
         // AM 0.27 无法注入自定义头 → 桥接端点接受静态 Bearer token（T10.1c 实测决策）
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
-        headers.set("Authorization", "Bearer sonarcad-alert-bridge");
+        headers.set("Authorization", "Bearer test-alert-token");
         String amBody = "{\"status\":\"firing\",\"alerts\":[{\"status\":\"firing\","
                 + "\"labels\":{\"alertname\":\"X\",\"severity\":\"warning\"}}]}";
         ResponseEntity<String> resp = rest.exchange(

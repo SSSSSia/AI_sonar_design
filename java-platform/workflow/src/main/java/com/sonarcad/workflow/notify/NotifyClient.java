@@ -24,10 +24,20 @@ public class NotifyClient {
 
     private static final Logger log = LoggerFactory.getLogger(NotifyClient.class);
 
-    private final HttpClient http = HttpClient.newBuilder()
+    @FunctionalInterface
+    public interface LocalPublisher {
+        void publish(String sid, Map<String, Object> envelope);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required=false)
+    private LocalPublisher local;
+
+    private static final class Remote {
+        private static final HttpClient HTTP = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofSeconds(2))
             .build();
+    }
     private final ObjectMapper mapper = new ObjectMapper();
     private final String baseUrl;
 
@@ -37,6 +47,10 @@ public class NotifyClient {
 
     public void publish(String sessionId, Map<String, Object> envelope) {
         try {
+            if (local != null) {
+                local.publish(sessionId, envelope);
+                return;
+            }
             HttpRequest request = HttpRequest.newBuilder(
                             URI.create(baseUrl + "/internal/sessions/" + sessionId + "/messages"))
                     .header("Content-Type", "application/json")
@@ -44,7 +58,7 @@ public class NotifyClient {
                     .timeout(Duration.ofSeconds(3))
                     .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(envelope)))
                     .build();
-            http.sendAsync(request, HttpResponse.BodyHandlers.discarding())
+            Remote.HTTP.sendAsync(request, HttpResponse.BodyHandlers.discarding())
                     .orTimeout(3, TimeUnit.SECONDS)
                     .whenComplete((resp, ex) -> {
                         if (ex != null) {

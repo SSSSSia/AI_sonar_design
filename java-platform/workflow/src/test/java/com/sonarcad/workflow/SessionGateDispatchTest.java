@@ -432,4 +432,50 @@ class SessionGateDispatchTest {
         verify(taskPublisher).publishRework("s1", "A3", "r1");
         verify(taskPublisher, never()).publishA3Task("s1");
     }
+
+    @Test void finalReceiptMustMatchApprovalAndDoesNotRegenerate() {
+        ready("running","A5",head(1),head(2),head(3),head(4),head(5));
+        assertThrows(ResponseStatusException.class,() -> service.finishStage("s1","A5",6,true));
+        when(irSnapshotMapper.approvedDelivery("s1","snapshot2","snapshot3","snapshot4")).thenReturn(true);
+        assertEquals("completed", service.finishStage("s1","A5",6,true).getPipelineStatus());
+        assertEquals("completed", service.finishStage("s1","A5",6,false).getPipelineStatus());
+        verify(sessionMapper,times(1)).update(any(),any());
+        verifyNoInteractions(taskPublisher);
+    }
+
+    @Test void userResumeRequeuesOnlyOutsideManagedPauses() {
+        for (String stage : List.of("A3","A4")) {
+            ready("paused",stage);
+            assertThrows(ResponseStatusException.class,() -> service.fireEvent("s1",PipelineEvent.RESUME));
+            ready("running",stage);
+            assertEquals(java.util.Set.of(),service.allowedEvents("s1").get("events"));
+            assertThrows(ResponseStatusException.class,() -> service.fireEvent("s1",PipelineEvent.PAUSE));
+        }
+        ready("paused","A1",head(0));
+        assertEquals("running",service.fireEvent("s1",PipelineEvent.RESUME).getPipelineStatus());
+        verify(taskPublisher).publishA1Task("s1");
+        verifyNoMoreInteractions(taskPublisher);
+    }
+
+    @Test void unversionedReviewCannotCommit() {
+        var reviews = mock(com.sonarcad.workflow.session.ReviewService.class);
+        var ctrl = new com.sonarcad.workflow.web.ReviewController(reviews, mock(AuditRecorder.class));
+        for (String gate : List.of("gate1","gate2","knowledge")) {
+            var body = new com.sonarcad.workflow.web.ReviewController.DecideRequest(
+                "approved",null,null,null,gate.equals("gate2")?2:null,null,null,null);
+            assertThrows(ResponseStatusException.class, () -> ctrl.decide("s1",gate,body,"user"));
+        }
+        verifyNoInteractions(reviews);
+    }
+
+    @Test void staleFailuresCannotUndoANewerGeneration() {
+        ready("running","A2",head(1));
+        assertThrows(ResponseStatusException.class,() -> service.failStage("s1","A2","older"));
+        assertThrows(ResponseStatusException.class,() -> service.failStage("s1","A1","snapshot1"));
+        ready("running","A2",head(1),head(2));
+        assertThrows(ResponseStatusException.class,() -> service.failStage("s1","A2","snapshot1"));
+        verify(sessionMapper,never()).update(any(),any());
+        ready("running","A2",head(1));
+        assertEquals("failed",service.failStage("s1","A2","snapshot1").getPipelineStatus());
+    }
 }

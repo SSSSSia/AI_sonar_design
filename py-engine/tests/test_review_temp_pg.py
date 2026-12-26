@@ -77,13 +77,16 @@ def test_review_lock_and_revision_with_temporary_postgres_tables(monkeypatch):
 
         assert db.execute("SELECT COUNT(*) FROM ir_snapshots WHERE ir_type='IR2'").fetchone() == (1,)
         db.execute("UPDATE design_sessions SET pipeline_status='paused',current_stage='gate1'")
+        db.execute("""CREATE TEMP TABLE workflow_outbox (
+            id uuid,session_id uuid,stage text,input_id uuid,ir2_id uuid)""")
+        db.execute("""INSERT INTO ir_snapshots(session_id,ir_type,version,content)
+                      VALUES(%s,'IR0',1,%s)""", (sid, Jsonb({"raw_text":"用户需求"})))
         new = [{"dimension":"间距","value":"25 mm","explicit":True}]
-        assert ir_store.commit_ir1_revision(sid,1,1,new,[]) == (2,["IR2"])
+        assert ir_store.commit_ir1_revision(sid,1,1,new,[]) == (2,["IR1","IR2"])
         with pytest.raises(ir_store.RevisionConflict):
             ir_store.commit_ir1_revision(sid,1,1,new,[])
-        assert not ir_store.fail_ir1_dispatch(sid,1)
-        assert ir_store.fail_ir1_dispatch(sid,2)
-        assert db.execute("SELECT pipeline_status,current_stage FROM design_sessions").fetchone() == ("failed","A2")
+        assert db.execute("SELECT stage FROM workflow_outbox").fetchall() == [("A1",)]
+        assert db.execute("SELECT pipeline_status,current_stage FROM design_sessions").fetchone() == ("running","A1")
         updated = db.execute("SELECT content FROM ir_snapshots WHERE ir_type='IR1' AND version=2").fetchone()[0]
         assert updated["objectives"] == new
         assert updated["brief_notes"] == ir1["brief_notes"][1:]

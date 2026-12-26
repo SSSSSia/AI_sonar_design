@@ -1,4 +1,4 @@
-# T9.5（PHASE-009）前端镜像：node 构建 → nginx 托管静态资源 + 反代 gateway/notify
+# 前端镜像由 node 构建，nginx 提供静态资源并将 API 和 WebSocket 转发给 app。
 # 构建：docker build -f deploy/docker/frontend.Dockerfile .（上下文 = 仓库根）
 FROM node:20-alpine AS build
 WORKDIR /app

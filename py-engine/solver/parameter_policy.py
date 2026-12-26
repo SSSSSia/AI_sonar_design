@@ -47,6 +47,10 @@ def state(row: dict[str, Any]) -> str:
         return "inferred"
     if kind in ("formula", "standard"):
         return kind
+    if (kind is None and "dimension" in row) or (kind == "estimated" and ref in CONFIRMED_REFS):
+        from solver.requirements import input_issue
+        if input_issue(row):
+            return "inferred"
     if kind in ("estimated", None) and ref in CONFIRMED_REFS:
         if ref.startswith("E1/") or str(row.get("derivation", "")).startswith(
             "设计人员确认"
@@ -118,6 +122,34 @@ def _layout_prefix(line: str, excluded: set[str]) -> str:
     return ""
 
 
+def _confirmed_layout(line: str, rows: list[dict]) -> bool:
+    """只保留与当前明确登记的排/列/层数一致的独立布局句。禁止用相等数字推断别的量。"""
+    # The two axes of an array must both agree with the approved parameters.
+    grid = re.fullmatch(
+        r"(?:[^。\d]*[阵板][^。\d]*)?按\s*([1-9]\d*)\s*行\s*[×xX]\s*([1-9]\d*)\s*列"
+        r"(?:网格)?布置[^。\d]*。?", line)
+    if grid and not re.search(r"禁止|不按|参考|文献|示例|旧|原方案|建议|若|未确认|不采用", line):
+        return all(_confirmed_layout(f"阵列采用{n}{axis}布置", rows)
+                   for n, axis in zip(grid.groups(), ("行", "列")))
+    layout = re.fullmatch(
+        r"(阵列|阵面|换能器|水听器|阵元)(?:采用|按|设置为)\s*([1-9]\d*)\s*(排|行|列|层)"
+        r"(?:交错|平行|等距|对称|均匀|环形|矩形|直线)?(?:布置|排列|安装)。?", line)
+    if not layout:
+        return False
+    subject, number, axis = layout.groups()
+    names = {subject + axis + "数"}
+    if subject in ("阵列", "阵面", "阵元"):
+        names.add(axis + "数")
+    counts = [p for p in rows if p.get("name") in names]
+    if not counts:
+        return False
+    return all(
+        state(p) in ("explicit", "confirmed") and p.get("unit") in (None, "", "-", "—", "无量纲", axis)
+        and re.fullmatch(rf"{number}(?:\.0+)?\s*{axis}?", str(p.get("value")).strip())
+        for p in counts
+    )
+
+
 def cad_input(ir2: dict) -> dict:
     """Prevent prose, template selection, repair and cache from reintroducing excluded values."""
     if any(r.get("reason") == "conflict" for r in ir2.get("parameter_reviews", [])):
@@ -126,10 +158,18 @@ def cad_input(ir2: dict) -> dict:
     ir2 = {k: v for k, v in ir2.items() if k not in {"memory_review", "task_memory", "context_usage"}}
     rows = ir2.get("parameters") or []
     ready = execution_rows(rows)
-    # Do not feed historical rejected numbers back into generation via audit notes.
-    reviewed = any(state(p) == "confirmed" for p in ready)
-    if len(ready) == len(rows) and not reviewed:
-        return ir2
+    # A fully explicit parameter table can still have stale numeric prose.
+    # Always validate layout against this revision, including before the first edit.
+    narrative = str(ir2.get("design_document", ""))
+    if len(ready) == len(rows) and not any(state(p) == "confirmed" for p in ready):
+        # Keep the reviewed narrative and section formatting used by generation
+        # and repair. Strip the review appendix and stale row/column counts.
+        text = re.split(r"(?m)^\s*## (?:检索摘录|修订记录)", narrative, maxsplit=1)[0]
+        layout = re.compile(r"[0-9]+\s*(?:排|行|列|层)")
+        lines = [line for line in text.splitlines(keepends=True)
+                 if (not layout.search(line) and not re.search(r"(文献|参考|示例|旧值|旧长度|原方案).*\d", line))
+                 or _confirmed_layout(line.strip(), rows)]
+        return {**ir2, "design_document": "".join(lines)}
     ready_ids = {id(p) for p in ready}
     if not ready:
         raise ValueError("暂无可用于建模的参数，请在方案审阅中确认取值。")
@@ -140,12 +180,14 @@ def cad_input(ir2: dict) -> dict:
     # Keep non-numerical layout constraints when a draft mixes cases with active inputs.
     # Drop any lines about excluded fields, tables and the degraded retrieval appendix.
     excluded = {p["name"] for p in rows if id(p) not in ready_ids and p.get("name")}
-    narrative = str(ir2.get("design_document", ""))
     for raw in narrative.splitlines():
         line = raw.strip()
-        if line.startswith("## 检索摘录"):
+        if line.startswith(("## 检索摘录", "## 修订记录")):
             break
         if any(c.isnumeric() for c in line):
+            if _confirmed_layout(line, rows) and not any(n in line for n in excluded):
+                lines.append(line)
+                continue
             line = _layout_prefix(line, excluded)
         if (
             line

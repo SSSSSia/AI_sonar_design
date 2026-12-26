@@ -70,8 +70,32 @@ export async function uploadDocument(file: File, baseId?: string) {
   return resp.data
 }
 
+export type CleanupStep = 'minio' | 'vectors' | 'graph'
+export interface CleanupJob {
+  doc_id: string
+  filename: string
+  remaining: CleanupStep[]
+  attempts: number
+  touched_at: string
+}
+
+interface CleanupResult {
+  doc_id: string
+  cleanup: Partial<Record<CleanupStep, true | number | 'shared' | 'pending'>>
+  remaining: CleanupStep[]
+}
+
 export function deleteDocument(docId: string) {
-  return del<{ doc_id: string; deleted: boolean; cleanup: Record<string, unknown> }>(`/kb/documents/${docId}`)
+  return del<Omit<CleanupResult, 'remaining'> & { deleted: boolean; remaining: CleanupStep[] | null }>(
+    `/kb/documents/${encodeURIComponent(docId)}`)
+}
+
+export function listCleanupJobs() {
+  return get<{ pending: CleanupJob[] }>('/kb/document-cleanups')
+}
+
+export function retryCleanup(docId: string) {
+  return post<CleanupResult>(`/kb/document-cleanups/${encodeURIComponent(docId)}/retry`)
 }
 
 export function chunkDocument(docId: string, size?: number, overlap?: number) {

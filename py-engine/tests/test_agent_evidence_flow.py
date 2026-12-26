@@ -1,4 +1,4 @@
-"""A1 检索 → A2 证据裁决 → 人工修订 IR1 → A2 重算。模拟外部 I/O，不启动服务。"""
+"""A1 检索 → A2 证据裁决 → 人工修订 IR1 → A1 重检 → A2 重算。模拟外部 I/O，不启动服务。"""
 
 import json
 import re
@@ -65,13 +65,10 @@ def test_recover_two_documents_and_resolve_spacing_at_gate1(monkeypatch):
     assert review["reason"] == "conflict"
     assert [(r["source_ref"], r["value"]) for r in review["candidates"]] == [("A#p1", "20"), ("B#p2", "30")]
 
-    # 保留实际修订处理函数、IR1 契约与 A2 计算，替换数据存储和 Celery 投递。
-    from ir_contract import validate_ir
-
     def commit(sid, v1, v2, objectives, missing_items):
         assert (sid, v1, v2) == ("session", 1, 1)
-        revised.update(validate_ir("IR1", {**ir1, "objectives": objectives, "missing_items": missing_items}))
-        return 2, ["IR2"]
+        revised.update(objectives=objectives, missing_items=missing_items)
+        return 2, ["IR1", "IR2"]
 
     revised = {}
     monkeypatch.setattr(cad.ir_store, "commit_ir1_revision", commit)
@@ -80,16 +77,20 @@ def test_recover_two_documents_and_resolve_spacing_at_gate1(monkeypatch):
     req = cad.Ir1RevisionBody(expected_ir1_version=1, expected_ir2_version=1,
                               objectives=[*ir1["objectives"], dict(dimension="间距", value="25 mm", explicit=True)])
     result = cad.revise_ir1("session", req, user="designer")
-    assert result["ir1_version"] == 2 and result["a2_redispatched"] and result["invalidated"] == ["IR2"]
-    enqueue.assert_called_once_with("session")
+    assert result["ir1_version"] == 2 and result["a1_queued"] and result["invalidated"] == ["IR1", "IR2"]
+    enqueue.assert_not_called()  # 入队由存储事务完成，API 不得直接重放 A2。
     assert ir1["objectives"] == plan["objectives"]
     assert revised["objectives"][0]["explicit"] is False
-    assert revised["retrieval_trace"] == ir1["retrieval_trace"]
-    updated = a2.run(revised)
-    assert extracted == [{"A#p1", "B#p2", "G#结构:水听器"}] * 2
+    hits["间距 25 mm 阵元间距"] = RetrievalResult(
+        "", "vector", hits=[dict(doc_id="A", location="p5", text="阵元间距为25 mm。")])
+    fresh = A1Agent(llm=planner, kb_batch=retrieve).run(
+        {"raw_text": "线列阵，间距 25 mm", "_user_revision": revised}, kb_ids=["demo"])
+    assert fresh["retrieval_trace"][0]["query"] == "间距 25 mm 阵元间距"
+    updated = a2.run(fresh)
+    assert extracted == [{"A#p1", "B#p2", "G#结构:水听器"}, {"A#p5", "B#p2"}]
     assert "parameter_reviews" not in updated
     values = {p["name"]: p for p in updated["parameters"]}
     assert values["间距"]["source_ref"] == "IR1.objectives"
     assert (values["间距"]["value"], values["间距"]["unit"]) == (25, "mm")
     assert values["有效波束成形频率上限"]["value"] == 30000
-    assert len(calls) == 6
+    assert len(calls) == 11 and all(scope == ["demo"] for _, scope in calls)

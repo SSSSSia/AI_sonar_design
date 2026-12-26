@@ -17,17 +17,34 @@ from datetime import timedelta
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from api.authz import require_user, require_writer
 from cad_agent import service
-from storage import ir_store, tune_store
+from storage import cad_revision, ir_store, tune_store
 
 logger = logging.getLogger("sonarcad.cad_agent.api")
 
 router = APIRouter(prefix="/cad-agent", tags=["cad-agent"])
 
 _LONGPOLL_CAP_S = 25  # 低于网关默认读超时，插件按返回即发起下一轮
+
+
+def _read_model_files(step: UploadFile, fcstd: UploadFile | None) -> tuple[bytes, bytes | None]:
+    """Bound the combined in-memory upload before allocating a revision or CAD job."""
+    from cad_engine.execution import MAX_RESULT
+    def read(file: UploadFile, remaining: int) -> bytes:
+        if file.size is not None and file.size > remaining:
+            raise HTTPException(413, "STEP 与 FCStd 文件总大小不能超过 128 MiB")
+        data = file.file.read(remaining + 1)
+        if len(data) > remaining:
+            raise HTTPException(413, "STEP 与 FCStd 文件总大小不能超过 128 MiB")
+        return data
+
+    model = read(step, MAX_RESULT)
+    if not model:
+        raise HTTPException(400, "step_file 为空")
+    return model, read(fcstd, MAX_RESULT - len(model)) if fcstd is not None else None
 
 
 def _tune_or_404(tune_id: str) -> dict[str, Any]:
@@ -37,11 +54,11 @@ def _tune_or_404(tune_id: str) -> dict[str, Any]:
     return tune
 
 
-def _ir3_or_404(sid: str) -> tuple[dict[str, Any], int]:
-    ir3 = ir_store.get_latest_snapshot(sid, "IR3")
-    if not ir3 or not ir3.get("step_file"):
-        raise HTTPException(status_code=404, detail="IR3 尚未生成，无 CAD 产物可微调")
-    return ir3, ir_store.get_latest_version(sid, "IR3")
+def _handle_conflict(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except cad_revision.Conflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 # ----------------------------------------------------------------------
@@ -51,12 +68,7 @@ def _ir3_or_404(sid: str) -> tuple[dict[str, Any], int]:
 def create_tune(sid: str, user: str = Depends(require_writer)) -> dict[str, Any]:
     """创建微调会话（A3 之后、审阅关②之前；同会话已有 active 会话→409 返回既有 id）。"""
     service.ensure_healed()
-    _ir3_or_404(sid)
-    active = tune_store.get_active_tune_session(sid)
-    if active:
-        raise HTTPException(status_code=409, detail=f"该设计会话已有进行中的微调会话: {active['id']}")
-    _, version = _ir3_or_404(sid)
-    row = tune_store.create_tune_session(sid, baseline_ir_version=version, created_by=user)
+    row = _handle_conflict(cad_revision.begin_tune, sid, user)
     return _with_rounds(row)
 
 
@@ -120,6 +132,7 @@ def get_context(tune_id: str, version: Optional[int] = Query(default=None),
         "tune_id": tune_id,
         "version": v,
         "step_url": url,
+        "sha256": ref.get("sha256"),
         "filename": ref["object_key"].split("/")[-1] or f"ir3_v{v}.step",
         "geometry_summary": _geometry_summary_text(ir3.get("geometry_summary")),
         "tune_status": tune["status"],
@@ -130,6 +143,7 @@ def get_context(tune_id: str, version: Optional[int] = Query(default=None),
 # 对话轮次
 # ----------------------------------------------------------------------
 class MessageBody(BaseModel):
+    expected_ir3_version: int = Field(strict=True, gt=0)
     text: str
     selection: dict[str, Any] | None = None
 
@@ -143,16 +157,8 @@ def post_message(tune_id: str, body: MessageBody, user: str = Depends(require_wr
         raise HTTPException(status_code=409, detail=f"微调会话已结束（{tune['status']}），不可继续对话")
     if not body.text.strip():
         raise HTTPException(status_code=400, detail="消息内容不能为空")
-    sid = str(tune["design_session_id"])
-    latest = tune_store.latest_round_no(tune_id)
-    if latest:
-        last = tune_store.get_round(tune_id, latest)
-        if last and last["status"] in ("running", "awaiting_upload"):
-            raise HTTPException(status_code=409,
-                                detail=f"上一轮 r{latest} 尚未收敛（{last['status']}），请等待完成或先上传/放弃该轮产物")
-    _, baseline = _ir3_or_404(sid)
-    rnd = tune_store.create_round(tune_id, latest + 1, baseline_ir_version=baseline,
-                                  prompt=body.text.strip(), selection=body.selection, created_by=user)
+    rnd = _handle_conflict(cad_revision.create_round, tune, body.expected_ir3_version,
+                           body.text.strip(), user, body.selection)
     service.spawn_round(tune, rnd)
     return rnd
 
@@ -171,7 +177,7 @@ def get_round(tune_id: str, round_no: int, user: str = Depends(require_user)) ->
 @router.get("/tune/{tune_id}/tool-calls")
 async def poll_tool_calls(tune_id: str, cursor: int = Query(default=0, ge=0),
                           wait: int = Query(default=15, ge=0, le=_LONGPOLL_CAP_S),
-                          user: str = Depends(require_user)) -> dict[str, Any]:
+                          user: str = Depends(require_writer)) -> dict[str, Any]:
     """长轮询：cursor 之后 pending 的工具调用；wait 秒内无新调用返回空数组。
 
     T9.1 async 化：原同步实现每连接占用线程池线程最长 25s（wait 上限），
@@ -199,9 +205,9 @@ class ToolResultBody(BaseModel):
 
 @router.post("/tune/{tune_id}/tool-calls/{call_id}/result")
 def complete_tool_call(tune_id: str, call_id: int, body: ToolResultBody,
-                       user: str = Depends(require_user)) -> dict[str, Any]:
+                       user: str = Depends(require_writer)) -> dict[str, Any]:
     _tune_or_404(tune_id)
-    if tune_store.get_tool_call(call_id) is None:
+    if not cad_revision.tool_in_tune(tune_id, call_id):
         raise HTTPException(status_code=404, detail=f"工具调用 {call_id} 不存在")
     done = tune_store.complete_tool_call(call_id, body.model_dump())
     if done is None:
@@ -226,10 +232,7 @@ def upload_version(tune_id: str,
     tune = _tune_or_404(tune_id)
     if tune["status"] != "active":
         raise HTTPException(status_code=409, detail=f"微调会话已结束（{tune['status']}），不可上传")
-    step_bytes = step_file.file.read()
-    if not step_bytes:
-        raise HTTPException(status_code=400, detail="step_file 为空")
-    fcstd_bytes = fcstd_file.file.read() if fcstd_file else None
+    step_bytes, fcstd_bytes = _read_model_files(step_file, fcstd_file)
     try:
         return service.finalize_version(tune, round_no, step_bytes, fcstd_bytes, script or None)
     except ValueError as exc:
@@ -242,6 +245,7 @@ class FinalizeBody(BaseModel):
 
 @router.post("/tune/{tune_id}/versions/manual")
 def upload_manual_version(tune_id: str,
+                          expected_ir3_version: int = Form(..., gt=0),
                           step_file: UploadFile = File(...),
                           fcstd_file: Optional[UploadFile] = File(default=None),
                           user: str = Depends(require_writer)) -> dict[str, Any]:
@@ -249,16 +253,17 @@ def upload_manual_version(tune_id: str,
     tune = _tune_or_404(tune_id)
     if tune["status"] != "active":
         raise HTTPException(status_code=409, detail=f"微调会话已结束（{tune['status']}），不可上传")
-    step_bytes = step_file.file.read()
-    if not step_bytes:
-        raise HTTPException(status_code=400, detail="step_file 为空")
-    fcstd_bytes = fcstd_file.file.read() if fcstd_file else None
-    round_no = service.begin_manual_round(tune)
+    step_bytes, fcstd_bytes = _read_model_files(step_file, fcstd_file)
+    rnd = _handle_conflict(cad_revision.create_round, tune, expected_ir3_version,
+                           "设计师手动上传 FreeCAD 模型", user, script=service.MANUAL_UPLOAD_SCRIPT)
     try:
-        return service.finalize_version(tune, round_no, step_bytes, fcstd_bytes,
+        return service.finalize_version(tune, rnd["round_no"], step_bytes, fcstd_bytes,
                                         service.MANUAL_UPLOAD_SCRIPT)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        cad_revision.fail_manual(rnd["id"])
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise
 
 
 @router.post("/tune/{tune_id}/finalize")
@@ -269,7 +274,7 @@ def finalize_tune(tune_id: str, body: FinalizeBody | None = None,
     if tune["status"] != "active":
         raise HTTPException(status_code=409, detail=f"微调会话当前为 {tune['status']}，不可定稿")
     note = body.note if body else None
-    row = tune_store.update_tune_status(tune_id, "finalized", note=note)
+    row = _handle_conflict(cad_revision.finish_tune, tune, "finalized", note)
     _notify_cad(tune, "finalized")
     return _after_tune(tune, row)
 
@@ -280,7 +285,7 @@ def close_tune(tune_id: str, user: str = Depends(require_writer)) -> dict[str, A
     tune = _tune_or_404(tune_id)
     if tune["status"] != "active":
         raise HTTPException(status_code=409, detail=f"微调会话当前为 {tune['status']}，不可放弃")
-    row = tune_store.update_tune_status(tune_id, "abandoned")
+    row = _handle_conflict(cad_revision.finish_tune, tune, "abandoned")
     _notify_cad(tune, "closed")
     return _after_tune(tune, row)
 
@@ -297,6 +302,16 @@ def _after_tune(tune: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+class RetryModelBody(BaseModel):
+    expected_ir2_version: int = Field(strict=True, gt=0)
+
+
+@router.post("/sessions/{sid}/retry-model")
+def retry_model(sid: str, body: RetryModelBody, user: str = Depends(require_writer)) -> dict[str, Any]:
+    _handle_conflict(cad_revision.retry_model, sid, body.expected_ir2_version)
+    return {"a3_queued": True, "ir2_version": body.expected_ir2_version}
+
+
 @router.post("/sessions/{sid}/revalidate")
 def revalidate(sid: str, user: str = Depends(require_writer)) -> dict[str, Any]:
     return _start_revalidation(sid)
@@ -308,13 +323,7 @@ def _start_revalidation(sid: str) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="仅审阅关②暂停时可重新校验")
     if tune_store.get_active_tune_session(sid):
         raise HTTPException(status_code=409, detail="请先结束 CAD 微调")
-    if not ir_store.claim_revalidation(sid):
-        raise HTTPException(status_code=409, detail="当前报告仍有效、校验已开始，或方案和模型不完整")
-    try:
-        _redispatch_a4(sid)
-    except Exception as exc:
-        ir_store.update_stage(sid, "gate2")
-        raise HTTPException(status_code=503, detail="重新校验派发失败，请稍后重试") from exc
+    _handle_conflict(cad_revision.revalidate, sid)
     return {"redispatched": True, "note": "已提交重新校验，完成后回到审阅关②"}
 
 
@@ -338,57 +347,48 @@ def list_param_proposals(sid: str, status: Optional[str] = Query(default=None),
     return {"proposals": rows}
 
 
-class ConfirmProposalsBody(BaseModel):
-    proposal_ids: list[str] = []  # 空 = 应用全部 proposed（前端「全部应用」）
+class CadBaseline(BaseModel):
+    expected_ir2_version: int = Field(strict=True, gt=0)
+    expected_ir3_version: int = Field(strict=True, gt=0)
+
+
+class ConfirmProposalsBody(CadBaseline):
+    # 只能应用实际展示并确认过的提案，空列表不得隐式包含随后到达的提案。
+    proposal_ids: list[str] = Field(min_length=1)
 
 
 @router.post("/sessions/{sid}/param-proposals/confirm")
 def confirm_param_proposals(sid: str, body: ConfirmProposalsBody,
                             user: str = Depends(require_writer)) -> dict[str, Any]:
-    """确认回写（E1 核心闭环）：IR2 追加新版本（value+derivation 同步+修订段）→
-    IR4/IR5 定向失效 → 重派 a4_task → STAGE_DONE 后自动重挂 gate2 复审（复用
-    pauseAtGate 乐观条件：paused+A4 ≠ gate2 命中更新）。仅 paused 会话可回写
-    （completed 无复审链路，如实 409）；全部提案已 applied 时视为重派重试（幂等）。
-    T14.2：同参数多轮提案先归并（每参数只应用最新一条，旧提案标 superseded）——
-    "全部应用"不再发生旧值反向覆盖（审查问题 5a）。"""
+    """按用户查看的 IR2 / IR3 版本确认实测提案，一次提交整批记录和复验消息。"""
     from storage import proposal_store
     from cad_agent.param_proposals import apply_proposals, cascade_dependents, merge_by_param
+    from solver.parameter_policy import state
+    from solver.units import canonical_unit, parameter_quantity
 
-    rows = proposal_store.list_for_session(sid, "proposed")
-    if body.proposal_ids:
-        wanted = set(body.proposal_ids)
-        rows = [r for r in rows if str(r["id"]) in wanted]
-        missing = wanted - {str(r["id"]) for r in rows}
-        if missing:
-            raise HTTPException(status_code=409,
-                                detail=f"提案不可应用（不存在或已处理）: {sorted(missing)[:3]}")
-    if not rows:
-        applied_rows = proposal_store.list_for_session(sid, "applied")
-        if applied_rows:
-            # 重试路径：提案已落地但 a4 重派未完成 → 仅重派
-            _redispatch_a4(sid)
-            return {"applied": 0, "ir2_version": applied_rows[0].get("applied_ir2_version"),
-                    "redispatched": True, "note": "提案已应用过，本次仅重派 A4（上轮派发可能失败）"}
-        raise HTTPException(status_code=400, detail="无可应用的提案")
-
-    winners, superseded_rows = merge_by_param(rows)
+    wanted = set(body.proposal_ids)
+    rows = [r for r in proposal_store.list_for_session(sid, "proposed") if str(r["id"]) in wanted]
+    if len(rows) != len(wanted):
+        raise HTTPException(status_code=409, detail="提案已处理或不存在，请刷新后核对当前结果。")
+    rows, superseded_rows = merge_by_param(rows)
+    applied_ids = [str(r["id"]) for r in rows]
     superseded_ids = [str(r["id"]) for r in superseded_rows]
-    rows = winners
-
-    session = _session_or_404(sid)
-    if session.get("pipeline_status") != "paused":
-        raise HTTPException(
-            status_code=409,
-            detail=f"会话状态为 {session.get('pipeline_status')}：提案回写需审阅关②暂停态（复审链路）；"
-                   "已完成会话的参数变更请走审阅关驳回返工")
-
     ir2 = ir_store.get_latest_snapshot(sid, "IR2")
     if ir2 is None:
         raise HTTPException(status_code=404, detail="IR2 快照缺失，无法回写")
-    from solver.parameter_policy import execution_rows
-    eligible = {p["id"] for p in execution_rows(ir2.get("parameters", []))}
-    if any(r["param_id"] not in eligible for r in rows):
-        raise HTTPException(status_code=409, detail="提案对应的参数已失效或待确认，请先核对当前方案。")
+    inputs = {p["id"]: p for p in ir2.get("parameters", []) if state(p) in ("explicit", "confirmed")}
+    for row in rows:
+        p = inputs.get(row["param_id"])
+        if p is None or int(row["ir3_version"]) != body.expected_ir3_version:
+            raise HTTPException(status_code=409, detail="提案并非当前模型的有效输入，请刷新核对。")
+        try:
+            old = parameter_quantity(p)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="无法核对原登记值，请检查参数单位。") from exc
+        if (old.unit != canonical_unit(row["unit"]) or not math.isclose(old.value, float(row["old_value"]))
+                or not math.isfinite(row["new_value"]) or row["new_value"] <= 0):
+            raise HTTPException(status_code=409, detail="实测提案与当前登记的取值或单位不匹配。")
+        row["reason"] = f"反向提案确认（r{row['round_no']} 微调）"
     round_no = max(int(r["round_no"]) for r in rows)  # 修订段标注最新轮次
     try:
         new_ir2 = apply_proposals(ir2, rows, round_no)
@@ -403,34 +403,9 @@ def confirm_param_proposals(sid: str, body: ConfirmProposalsBody,
     except Exception as exc:  # IrContractError 等
         raise HTTPException(status_code=500, detail=f"回写后 IR2 未过契约校验: {exc}") from exc
 
-    ir2_version = ir_store.save_snapshot(sid, "IR2", new_ir2, created_by="e1_tune")
-    invalidated = ir_store.mark_invalidated(sid, ["IR4", "IR5"])
-    if superseded_ids:
-        proposal_store.mark(superseded_ids, "superseded", user)
-    applied_ids = [str(r["id"]) for r in rows]
-    proposal_store.mark(applied_ids, "applied", user, applied_ir2_version=ir2_version)
-    # T12.2：反向确认也计入传播链（origin=reverse_confirm，depth 顺延，不设上限检查——
-    # 反向 confirm 不重派 A3，几何即真相，链在此自然终止）
-    from storage import param_update_store
-
-    for r in rows:
-        try:
-            param_update_store.record(sid, str(r["param_id"]), float(r["old_value"]),
-                                      float(r["new_value"]), str(r.get("unit") or "mm"),
-                                      f"反向提案确认（r{r['round_no']} 微调）",
-                                      param_update_store.current_depth(sid) + 1,
-                                      ir2_version, user, origin="reverse_confirm")
-        except Exception:  # 链记录失败不阻断确认主链路
-            logger.warning("E1 反向确认链深记录失败 session=%s", sid, exc_info=True)
-    try:
-        _redispatch_a4(sid)
-    except Exception as exc:
-        # 派发失败自愈：IR2/失效已落地，提案退回 proposed 供幂等重试（A-16 如实报状态）
-        proposal_store.rearm(sid, ir2_version)
-        logger.warning("E1 a4 重派失败 session=%s（提案已退回 proposed）: %s", sid, exc)
-        raise HTTPException(
-            status_code=503,
-            detail=f"IR2 v{ir2_version} 已回写、IR4/IR5 已失效，但 A4 重派失败（{exc}）；请重试确认") from exc
+    ir2_version, invalidated = _handle_conflict(
+        cad_revision.commit_parameters, sid, body.expected_ir2_version, body.expected_ir3_version,
+        new_ir2, user, rows, superseded=superseded_rows)
     logger.info("E1 回写完成 session=%s: IR2 v%s, 失效=%s, 提案 %d 条（取代 %d 条）, 重派 A4",
                 sid, ir2_version, invalidated, len(applied_ids), len(superseded_ids))
     return {"applied": len(applied_ids), "ir2_version": ir2_version,
@@ -450,7 +425,8 @@ def ignore_param_proposal(proposal_id: str, user: str = Depends(require_writer))
         raise HTTPException(status_code=404, detail=f"提案不存在: {proposal_id}")
     if row["status"] != "proposed":
         raise HTTPException(status_code=409, detail=f"提案已处理（{row['status']}）")
-    proposal_store.mark([proposal_id], "ignored", user)
+    if not proposal_store.mark([proposal_id], "ignored", user):
+        raise HTTPException(status_code=409, detail="提案已处理，请刷新。")
     return {"id": proposal_id, "status": "ignored"}
 
 
@@ -461,31 +437,15 @@ def _session_or_404(sid: str) -> dict[str, Any]:
     return row
 
 
-def _redispatch_a4(sid: str) -> None:
-    """重派 a4_task（E1 复审链）：与 kb_build 同款进程内 delay（celery_app 模块级 set_default）。
-    派发失败抛出由调用方转 503（IR2 已落库、提案已标 applied，幂等重试入口见 confirm）。"""
-    from worker.tasks import a4_task
-
-    a4_task.delay(sid)
-
-
-# ----------------------------------------------------------------------
-# E1 正向参数更新（T12.2）：文档→CAD（总体设计 §5.6/§8.2 认领）
-# ----------------------------------------------------------------------
-class ParamUpdateBody(BaseModel):
-    value: float
+class ParamUpdateBody(CadBaseline):
+    value: float = Field(strict=True)
     reason: Optional[str] = None
 
 
 @router.post("/sessions/{sid}/parameters/{pid}/update")
 def update_parameter(sid: str, pid: str, body: ParamUpdateBody,
                      user: str = Depends(require_writer)) -> dict[str, Any]:
-    """E1 正向联动：修改 IR2 参数 → 下游公式依赖重算（T14.7）→ A3 重新建模 →
-    gate2 复审（局部回环，不回 A1/A2）。
-
-    变更抑制（系统实施方案 Origin Lock/Max Depth=3 的务实落地）：
-    ①仅 paused@gate2 可发起（单飞行窗口，串行化）；②传播深度 >3 拒绝；③A3 重算后
-    几何若仍与参数有偏差，反向提案照常生成但挂起待人工确认（确认制=回写拦截器）。"""
+    """每次人工改参独立发起一次建模，事务内校验基线并排入可靠队列。"""
     from storage import param_update_store
     from cad_agent.param_proposals import apply_forward_update, cascade_dependents
 
@@ -509,16 +469,16 @@ def update_parameter(sid: str, pid: str, body: ParamUpdateBody,
     from solver.parameter_policy import state
     if state(param) not in ("explicit", "confirmed"):
         raise HTTPException(status_code=409, detail="仅可修改已确认的输入值。请先回到方案审阅，确认取值并重算。")
-    try:
-        depth = param_update_store.next_depth_or_raise(sid)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    depth = param_update_store.next_depth_or_raise()
 
     from solver import units
     try:
         old = units.parameter_quantity(param)
         old_value = old.value
         new_ir2 = apply_forward_update(ir2, pid, body.value, body.reason)
+        updated = next(p for p in new_ir2["parameters"] if p["id"] == pid)
+        if state(updated) != "confirmed":
+            raise ValueError("新值的单位或计数不符合该参数的要求。")
         cascaded = cascade_dependents(new_ir2, [str(pid)], f"E1 正向更新（{pid}）")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"参数更新失败：{exc}") from exc
@@ -529,22 +489,11 @@ def update_parameter(sid: str, pid: str, body: ParamUpdateBody,
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"更新后 IR2 未过契约校验: {exc}") from exc
 
-    ir2_version = ir_store.save_snapshot(sid, "IR2", new_ir2, created_by="e1_forward")
-    invalidated = ir_store.mark_invalidated(sid, ["IR3", "IR4", "IR5"])
-    param_update_store.record(sid, pid,
-                              float(old_value) if isinstance(old_value, (int, float)) else None,
-                              float(body.value), old.unit or str(param.get("unit") or ""), body.reason,
-                              depth, ir2_version, user)
-    try:
-        from worker.tasks import a3_task
-
-        a3_task.delay(sid)
-    except Exception as exc:
-        logger.warning("E1 正向更新 a3 重派失败 session=%s: %s", sid, exc)
-        raise HTTPException(
-            status_code=503,
-            detail=f"IR2 v{ir2_version} 已回写、IR3/IR4/IR5 已失效，但 A3 重派失败（{exc}）；"
-                   "请稍后以相同参数值重试（将追加新版本，历史留痕）") from exc
+    change = dict(param_id=pid, old_value=old_value, new_value=body.value,
+                  unit=old.unit or str(param.get("unit") or ""), reason=body.reason)
+    ir2_version, invalidated = _handle_conflict(
+        cad_revision.commit_parameters, sid, body.expected_ir2_version, body.expected_ir3_version,
+        new_ir2, user, [change])
     logger.info("E1 正向更新 session=%s %s: %s→%s（depth=%s, IR2 v%s, 依赖重算 %d 项），已重派 A3",
                 sid, pid, old_value, body.value, depth, ir2_version, len(cascaded))
     return {"ir2_version": ir2_version, "param_id": pid, "old_value": old_value,

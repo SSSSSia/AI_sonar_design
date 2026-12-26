@@ -42,8 +42,28 @@ def literal(path, field):
                 and any(isinstance(t, ast.Name) and t.id == field for t in n.targets))
 
 
+# Keep the fixed benchmark input independent of local acceptance drivers.
+TOWFISH_REQUIREMENT = (
+    "# 侧扫声呐拖鱼设计文档\n\n"
+    "## 1. 概述\n"
+    "侧扫声呐拖鱼（设备类型：拖鱼）为拖曳式水下声呐设备，细长回转体流线外形，"
+    "两端截锥收缩，尾部经拖曳环连接拖曳缆，中部设贯穿式水平稳定翼，单一连通实体。\n\n"
+    "## 2. 组成（沿轴线，段与段首尾相接不重叠）\n"
+    "首锥（大端半径 100 收缩到小端半径 10，长 150）→ 圆柱形耐压段主体"
+    "（半径 100、长 1200）→ 尾锥（大端半径 100 收缩到小端半径 15，长 100，小端朝外）。"
+    "稳定翼为单块薄板沿横向贯穿主体中部（弦长 400、单侧翼展 150、厚 10，与主体体积重叠）。"
+    "拖曳环为短空心圆柱（外半径 40、内半径 25、宽 15），沿轴线半嵌入尾锥小端并外露"
+    "（嵌入段长 20）。\n\n"
+    "## 3. 结构化参数清单（权威取值，参数须按以下名称逐项登记）\n"
+    "主体半径=100mm；主体耐压段长度=1200mm；首锥长度=150mm；首端小端半径=10mm；"
+    "尾锥长度=100mm；尾端小端半径=15mm；翼弦长=400mm；单侧翼展=150mm；翼厚=10mm；"
+    "拖曳环外半径=40mm；拖曳环内半径=25mm；拖曳环宽度=15mm；拖曳环嵌入段长=20mm\n\n"
+    "## 6. 配色\n主体深蓝，翼板浅灰，拖曳环橙色。"
+)
+
+
 def dataset():
-    raw = literal("_t197_final_flow.py", "REQUIREMENT")
+    raw = TOWFISH_REQUIREMENT
     a = literal("tests/load/baseline_driver.py", "STANDARD_REQUIREMENT")
     dimensions = {k: [int(v), "mm"] for k, v in re.findall(r"([\u4e00-\u9fff]+)=(\d+)mm", raw)}
     assert len(dimensions) == 13 and "1.5 米" in a

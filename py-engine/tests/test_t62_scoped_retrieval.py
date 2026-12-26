@@ -128,9 +128,8 @@ def test_route_bases_selects_hit_bases(svc, monkeypatch):
     monkeypatch.setattr(real_kb_store, "list_bases", FakeBasesStore.list_bases)
 
     def fake_query(q, kb_ids=None):
-        if kb_ids == ["kb-a"]:
-            return RetrievalResult("x", "text", [], [{"doc_id": "doc-a1", "location": "1"}])
-        return RetrievalResult("选定知识库范围内无可检索知识", "unavailable", [])
+        assert kb_ids == ["kb-a", "kb-b"]
+        return RetrievalResult("x", "text", [], [{"kb_id": "kb-a", "doc_id": "doc-a1", "location": "1"}])
 
     monkeypatch.setattr(svc, "query", fake_query)
     sel = svc.route_bases(["拖曳线列阵", "波束"])

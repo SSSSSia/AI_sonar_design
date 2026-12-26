@@ -52,7 +52,14 @@ public class ProjectController {
     @PatchMapping("/{id}")
     @PreAuthorize("hasAnyRole('admin','designer')")
     public ApiResponse<ProjectEntity> patch(@PathVariable String id, @RequestBody PatchProjectRequest req,
-                                            @RequestHeader(value = "X-User-Id", required = false) String userId) {
+                                            @RequestHeader(value = "X-User-Id", required = false) String userId,
+                                            @RequestHeader(value = "X-User-Roles", required = false) String roles) {
+        if (!visibility.canManage(id, userId, roles)) {
+            if (!visibility.canSee(id, userId, roles)) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "项目不存在: " + id);
+            }
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "仅管理员或项目负责人可修改项目");
+        }
         ProjectEntity p = projectMapper.selectById(id);
         if (p == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "项目不存在: " + id);

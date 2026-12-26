@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -48,12 +49,12 @@ def _approx_old(value: float, old_native: float) -> bool:
 
 
 def merge_by_param(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """同参数多轮提案归并（T14.2，审查问题 5a）：每参数只保留 (round_no, created_at)
+    """同参数多轮提案归并（T14.2，审查问题 5a）：每参数只保留 (ir3_version, round_no, created_at)
     最新的提案，其余为被取代者——"全部应用"时旧提案不再反向覆盖新值。
 
     返回 (winners, losers)：winners 按 (round_no, created_at) 升序，应用顺序无关紧要
     （参数互不重复）；losers 交调用方标 superseded。"""
-    ordered = sorted(rows, key=lambda r: (int(r.get("round_no") or 0),
+    ordered = sorted(rows, key=lambda r: (int(r.get("ir3_version") or 0), int(r.get("round_no") or 0),
                                           str(r.get("created_at") or ""), str(r.get("id") or "")))
     winners: dict[str, dict[str, Any]] = {}
     losers: list[dict[str, Any]] = []
@@ -102,7 +103,10 @@ def diff_proposals(ir2: dict[str, Any], baseline_ir3: dict[str, Any], new_ir3: d
     分段集合不一致时返回 []（无法自动对位，如实不猜）。链式微调基线（前次定稿版，
     linked_param_id 全 None）同理产 0 条。
     """
-    params_by_id = {str(p.get("id")): p for p in ir2.get("parameters") or []}
+    from solver.parameter_policy import state
+
+    params_by_id = {str(p.get("id")): p for p in ir2.get("parameters") or []
+                    if state(p) in ("explicit", "confirmed")}
     base_feats = {f.get("segment"): f for f in baseline_ir3.get("features") or []}
     new_feats = {f.get("segment"): f for f in new_ir3.get("features") or []}
     if not base_feats or set(base_feats) != set(new_feats):
@@ -198,8 +202,8 @@ def cascade_dependents(ir2: dict[str, Any], changed_ids: list[str],
 
     原地更新 new_ir2 中下游参数的 value + derivation（留「依赖重算」修订段——
     D14-3：直接更新而非二级提案，A4 复算兜底存在）；输入从**当前参数快照**取
-    （solver.deps.snapshot_inputs，经单位换算）。registry 无命中的动态公式/
-    必需输入缺失 → 跳过并记入 skips（调用方如实提示，不静默、不阻断主变更）。
+    （solver.deps.snapshot_inputs，经单位换算）。动态公式未登记，不建立自动依赖。
+    已登记的下游缺少必要输入或重算失败时终止本次修改，避免保存过期结果。
     返回 cascaded 明细列表。
     """
     from solver import deps
@@ -218,11 +222,13 @@ def cascade_dependents(ir2: dict[str, Any], changed_ids: list[str],
             continue  # 动态业务公式依赖未登记——不自动重算（deps 口径，A-16）
         inputs = deps.snapshot_inputs(params, p, spec)
         if inputs is None:
-            continue
+            raise ValueError(f"下游参数 {pid} 缺少必要输入，请先在方案审阅中核对。")
         try:
             result = recompute(key, inputs)
-        except Exception:  # KeyError（缺符号）/求值异常：跳过如实
-            continue
+        except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"下游参数 {pid} 无法重算，请核对公式输入。") from exc
+        if not math.isfinite(result.value):
+            raise ValueError(f"下游参数 {pid} 重算结果无效，请核对公式输入。")
         old_value = p.get("value")
         p["value"] = round(result.value, 4)
         inputs_text = ", ".join(f"{s}={result.inputs[s]}" for s in spec.symbols)

@@ -96,6 +96,9 @@ def parse_quantity(v) -> Quantity:
     m = _NUM.search(s)
     if not m:
         raise UnresolvableQuantity(f"无法从 {v!r} 解析数值")
+    if re.search(r"禁止|不得|不采用|不用|不要|不选|不应|不允许|排除|严禁|不使用|"
+                 r"不适用|不建议|\bnot\b|\bnever\b|\bavoid\b", s[:m.start()], re.I):
+        raise UnresolvableQuantity(f"{v!r} 是否定表述，请确认实际采用值")
     if re.search(r"[<>≤≥]|超过|大于|小于|低于|高于|至少|至多|最多|最少|上限|下限|"
                  r"不多于|不少于|at (?:least|most)|(?:less|more) than", s[:m.start()], re.I):
         raise UnresolvableQuantity(f"{v!r} 是上下限约束，请确认实际采用值")

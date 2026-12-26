@@ -39,13 +39,13 @@ import { ir1Degraded, normalizeMissingItems, gateLabel, stageLabel, fmtTime } fr
 
 /** E1 参数变更提案卡（T11.3）：微调定稿实测几何 vs 登记参数的偏差，人工确认后回写 IR2
  *  （value+derivation 同步）→ IR4/IR5 定向失效 → A4 重算 → 回审阅关②复审。 */
-function ProposalCard({ sessionId }: { sessionId: string }) {
+function ProposalCard({ sessionId, ir2Version, ir3Version }: { sessionId: string; ir2Version: number; ir3Version: number }) {
   const { message, modal } = AntdApp.useApp()
   const writer = hasAnyRole(useAuthStore(s => s.roles), ['admin', 'designer'])
   const queryClient = useQueryClient()
   const [busy, setBusy] = useState(false)
   const proposalsQuery = useQuery({
-    queryKey: ['e1-proposals', sessionId],
+    queryKey: ['e1-proposals', sessionId, ir2Version, ir3Version],
     queryFn: () => listParamProposals(sessionId),
     refetchInterval: 30_000,
   })
@@ -53,7 +53,7 @@ function ProposalCard({ sessionId }: { sessionId: string }) {
   if (proposalsQuery.isError) return <Alert type="warning" showIcon message="暂时无法核对微调后的尺寸偏差"
     action={<Button size="small" onClick={() => void proposalsQuery.refetch()}>重试</Button>} />
   if (proposalsQuery.isLoading || proposals.length === 0) return null
-  const pending = proposals.filter((p) => p.status === 'proposed')
+  const pending = proposals.filter((p) => p.status === 'proposed' && p.ir3_version === ir3Version)
 
   const changes = latestChanges(pending)
   const newest = new Set(changes.map(p => p.id))
@@ -72,7 +72,9 @@ function ProposalCard({ sessionId }: { sessionId: string }) {
   async function apply(ids: string[]) {
     setBusy(true)
     try {
-      const r = await confirmParamProposals(sessionId, ids)
+      const r = await confirmParamProposals(sessionId, ids, {
+        expected_ir2_version: ir2Version, expected_ir3_version: ir3Version,
+      })
       message.success(`已更新 ${r.applied} 项参数，方案 v${r.ir2_version} 将重新校验并提交复审`)
       void queryClient.invalidateQueries({ queryKey: ['ir', sessionId] })
       void queryClient.invalidateQueries({ queryKey: ['session', sessionId] })
@@ -377,7 +379,7 @@ function VersionReview({
         </div>
         <Space wrap size={8}>
           {resolve && <Button disabled={submitting || savingPlan} onClick={() => resolve()}>修订需求</Button>}
-          {gate === 'gate2' && ir2 && paused && canWrite &&
+          {gate === 'gate2' && ir2 && paused && canWrite && !!versions?.IR2 && !!versions?.IR3 &&
             <Button disabled={submitting || !params(ir2).some(p => typeof p.value === 'number' && ['explicit','confirmed'].includes(parameterUsage(p)))}
               onClick={() => {
                 const p = params(ir2).find(p => typeof p.value === 'number' && ['explicit','confirmed'].includes(parameterUsage(p)))
@@ -395,7 +397,8 @@ function VersionReview({
       <div className="rb-grid" data-plan={gate === 'gate1'}>
         <div className="rb-stack rb-main">
           {modelStage && <ModelChecks parameters={ir2?.parameters} report={ir4} model={ir3} onGoReport={onGoReport} />}
-          {gate === 'gate2' && <ProposalCard sessionId={sessionId} />}
+          {gate === 'gate2' && paused && !!versions?.IR2 && !!versions?.IR3 &&
+            <ProposalCard sessionId={sessionId} ir2Version={versions.IR2} ir3Version={versions.IR3} />}
           {ir2 ? <ReviewParameters rows={params(ir2)} model={modelStage ? ir3 : null}
             onConfirm={submitting || savingPlan ? undefined : resolve}
             onTrace={setTraceParam} onKbRef={setKbRefParam}
@@ -482,7 +485,7 @@ function VersionReview({
                 .filter(x => x && !provided.has(x)),
               reason: '人工核对修订',
             })
-            message.success('已提交方案重算。请在新版本中核对取值和计算结果。')
+            message.success('已提交重新检索与方案重算。请在新版本中核对依据和计算结果。')
             setIr1Editing(false)
             void queryClient.invalidateQueries({ queryKey: ['ir', sessionId] })
             void queryClient.invalidateQueries({ queryKey: ['session', sessionId] })
@@ -497,8 +500,8 @@ function VersionReview({
       >
         <Alert
           type="info" showIcon style={{ marginBottom: 12 }}
-          message="确认后按现有检索材料重新生成方案。新增或改动的值将作为明确要求，其余推断项保持原状。请保留单位，删除冲突的同义项。"
-          description="本次已填写明确值的同名缺失项将在提交时移除。工况或资料范围改变时，请退回需求解析重新检索。"
+          message="确认后按修订的需求重新检索，再生成方案。请为长度、频率等数值写明单位，并核对同一参数的不同叫法。"
+          description="缺少单位或含禁止、范围等约束的值需单独核对。未确认的历史值仅供参考。"
         />
         <Form form={ir1Form} layout="vertical">
           <Form.List name="objectives">
@@ -536,7 +539,7 @@ function VersionReview({
         onCancel={() => setEditParam(null)}
         okText="更新并重新建模"
         onOk={async () => {
-          if (!editParam || editing) return
+          if (!editParam || editing || !versions?.IR2 || !versions?.IR3) return
           const values = await editForm.validateFields()
           if (!active.current) return
           if (values.value === undefined || !Number.isFinite(Number(values.value)) || Number(values.value) <= 0) {
@@ -545,7 +548,10 @@ function VersionReview({
           }
           setEditing(true)
           try {
-            const r = await updateParameter(sessionId, editParam.id, { value: Number(values.value), reason: values.reason })
+            const r = await updateParameter(sessionId, editParam.id, {
+              value: Number(values.value), reason: values.reason,
+              expected_ir2_version: versions.IR2, expected_ir3_version: versions.IR3,
+            })
             const casc = r.cascaded?.length ? `，依赖重算 ${r.cascaded.length} 项下游公式参数` : ''
             message.success(`已更新方案 v${r.ir2_version}${casc}。重新建模后将提交复审。`)
             setEditParam(null)

@@ -88,18 +88,20 @@ def test_finalize_invalidates_ir4_ir5(monkeypatch):
 
     state = {"saved": [], "invalidated": []}
     tune = {"id": "t-1", "design_session_id": "s-1", "status": "active"}
-    rnd = {"id": 9, "status": "awaiting_upload", "script": "result = model"}
+    rnd = {"id": 9, "baseline_ir_version": 6, "status": "awaiting_upload", "script": "result = model"}
     monkeypatch.setattr(service.tune_store, "get_round", lambda tid, no: rnd)
     monkeypatch.setattr("storage.object_store.upload_bytes",
                         lambda data, bucket, key, content_type="application/octet-stream":
                         {"bucket": bucket, "object_key": key})
     monkeypatch.setattr(service, "_inspect_step_file", lambda p: None)  # 提取禁用 → 降级如实
-    monkeypatch.setattr(ir_store, "get_latest_snapshot", lambda sid, t: {})
-    monkeypatch.setattr(ir_store, "save_snapshot",
-                        lambda sid, t, c, created_by: state["saved"].append(t) or 7)
-    monkeypatch.setattr(ir_store, "mark_invalidated",
-                        lambda sid, types: state["invalidated"].extend(types) or types)
-    monkeypatch.setattr(service.tune_store, "update_round", lambda rid, **kw: None)
+    monkeypatch.setattr(service, "inspect_step", lambda *a, **kw: {"ok": True, "solid_count": 1, "bbox_mm": [1, 2, 3]})
+    monkeypatch.setattr(ir_store, "get_snapshot", lambda sid, t, version: {"cadquery_script": "box()"})
+    def publish(tune, rnd, ir3):
+        state["saved"].append("IR3")
+        state["invalidated"] = ["IR4", "IR5"]
+        assert "box()" in ir3["cadquery_script"]
+        return 7, state["invalidated"]
+    monkeypatch.setattr(service.cad_revision, "publish", publish)
     monkeypatch.setattr(service, "_notify_ir_updated", lambda *a, **k: None)
     monkeypatch.setattr(service, "_notify_tune", lambda *a, **k: None)
     monkeypatch.setattr(service, "_generate_param_proposals", lambda *a, **k: None)

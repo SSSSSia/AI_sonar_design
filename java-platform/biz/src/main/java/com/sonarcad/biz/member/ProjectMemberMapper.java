@@ -16,22 +16,46 @@ import java.util.Map;
 @Mapper
 public interface ProjectMemberMapper {
 
-    @Select("SELECT pm.user_id, pm.role, pm.created_at, u.username, u.display_name "
-            + "FROM project_members pm LEFT JOIN users u ON u.id = pm.user_id "
-            + "WHERE pm.project_id = #{projectId} ORDER BY pm.created_at")
+    // V18 only backfilled the then-current projects. Include new owners even without a
+    // membership row and avoid duplicates when an old owner row is also present.
+    @Select("""
+            SELECT m.user_id, m.role, m.created_at, u.username, u.display_name
+            FROM (
+                SELECT owner_id AS user_id, 'owner' AS role, created_at
+                FROM projects WHERE id = #{projectId}::uuid AND owner_id IS NOT NULL
+                UNION ALL
+                SELECT pm.user_id, 'member' AS role, pm.created_at
+                FROM project_members pm JOIN projects p ON p.id = pm.project_id
+                WHERE pm.project_id = #{projectId}::uuid AND p.owner_id IS DISTINCT FROM pm.user_id
+            ) m LEFT JOIN users u ON u.id = m.user_id
+            ORDER BY m.created_at, m.user_id
+            """)
     List<Map<String, Object>> listForProject(@Param("projectId") String projectId);
 
-    @Select("SELECT role FROM project_members WHERE project_id = #{projectId} AND user_id = #{userId}")
+    @Select("""
+            SELECT CASE WHEN p.owner_id = #{userId}::uuid THEN 'owner'
+                        WHEN pm.user_id IS NOT NULL THEN 'member' END
+            FROM projects p LEFT JOIN project_members pm
+              ON pm.project_id = p.id AND pm.user_id = #{userId}::uuid
+            WHERE p.id = #{projectId}::uuid
+            """)
     String memberRole(@Param("projectId") String projectId, @Param("userId") String userId);
 
     @Select("SELECT u.id FROM users u WHERE u.username = #{username}")
     String findUserIdByUsername(@Param("username") String username);
 
-    @Insert("INSERT INTO project_members (project_id, user_id, role) VALUES (#{projectId}, #{userId}, #{role}) "
-            + "ON CONFLICT (project_id, user_id) DO UPDATE SET role = EXCLUDED.role")
-    int upsert(@Param("projectId") String projectId, @Param("userId") String userId, @Param("role") String role);
+    @Insert("""
+            INSERT INTO project_members (project_id, user_id, role)
+            SELECT id, #{userId}::uuid, 'member' FROM projects
+            WHERE id = #{projectId}::uuid AND owner_id IS DISTINCT FROM #{userId}::uuid
+            ON CONFLICT (project_id, user_id) DO NOTHING
+            """)
+    int addMember(@Param("projectId") String projectId, @Param("userId") String userId);
 
-    @Delete("DELETE FROM project_members WHERE project_id = #{projectId} AND user_id = #{userId} AND role <> 'owner'")
+    @Delete("""
+            DELETE FROM project_members WHERE project_id = #{projectId}::uuid AND user_id = #{userId}::uuid
+            AND NOT EXISTS (SELECT 1 FROM projects WHERE id = #{projectId}::uuid AND owner_id = #{userId}::uuid)
+            """)
     int deleteMember(@Param("projectId") String projectId, @Param("userId") String userId);
 
     @Delete("DELETE FROM project_members WHERE project_id = #{projectId}")

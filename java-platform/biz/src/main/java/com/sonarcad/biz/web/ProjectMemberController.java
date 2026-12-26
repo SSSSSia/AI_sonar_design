@@ -15,7 +15,7 @@ import java.util.Map;
  *   GET    /api/v1/projects/{id}/members            成员列表（可见者均可读）
  *   POST   /api/v1/projects/{id}/members            添加成员（admin/owner；按 username 解析）
  *   DELETE /api/v1/projects/{id}/members/{userId}   移除成员（admin/owner；owner 行不可移除）
- * 建表时已回填 projects.owner_id → role=owner（V18）；不提供 owner 转移（留后续）。
+ * 项目负责人以 projects.owner_id 为准，不能经成员增删转移。
  */
 @RestController
 @RequestMapping("/api/v1/projects/{id}/members")
@@ -61,7 +61,10 @@ public class ProjectMemberController {
             throw new org.springframework.web.server.ResponseStatusException(
                     org.springframework.http.HttpStatus.NOT_FOUND, "用户不存在: " + req.username());
         }
-        memberMapper.upsert(id, targetUserId, "member");
+        if ("owner".equals(memberMapper.memberRole(id, targetUserId))) {
+            throw new IllegalArgumentException("项目负责人已经拥有管理权限，不能改为普通成员");
+        }
+        memberMapper.addMember(id, targetUserId);
         auditRecorder.record(userId, "project.add_member", "project", id,
                 Map.of("member", req.username().trim()), null);
         Map<String, Object> out = new LinkedHashMap<>();

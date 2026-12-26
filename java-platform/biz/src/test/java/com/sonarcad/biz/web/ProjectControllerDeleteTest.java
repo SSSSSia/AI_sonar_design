@@ -67,18 +67,32 @@ class ProjectControllerDeleteTest {
     void patchRenamesProject() {
         ProjectEntity p = project("p1", "旧名");
         when(mapper.selectById("p1")).thenReturn(p);
+        when(memberMapper.memberRole("p1", "u-owner")).thenReturn("owner");
         ProjectEntity out = controller.patch("p1",
-                new ProjectController.PatchProjectRequest("新名", "TLA-2", null), null).data();
+                new ProjectController.PatchProjectRequest("新名", "TLA-2", null), "u-owner", "designer").data();
         assertThat(out.getName()).isEqualTo("新名");
         assertThat(out.getCode()).isEqualTo("TLA-2");
         verify(mapper).updateById(p);
     }
 
     @Test
+    void patchRequiresOwnerOrAdmin() {
+        var req = new ProjectController.PatchProjectRequest("新名", null, null);
+        when(memberMapper.memberRole("p1", "member")).thenReturn("member");
+        assertThatThrownBy(() -> controller.patch("p1", req, "member", "designer"))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getStatusCode().value()).isEqualTo(403));
+        assertThatThrownBy(() -> controller.patch("p1", req, "other", "designer"))
+                .isInstanceOfSatisfying(ResponseStatusException.class,
+                        e -> assertThat(e.getStatusCode().value()).isEqualTo(404));
+        org.mockito.Mockito.verifyNoInteractions(mapper, auditRecorder);
+    }
+
+    @Test
     void patchMissingProjectIs404() {
         when(mapper.selectById("p1")).thenReturn(null);
         assertThatThrownBy(() -> controller.patch("p1",
-                new ProjectController.PatchProjectRequest("新名", null, null), null))
+                new ProjectController.PatchProjectRequest("新名", null, null), "u-admin", "admin"))
                 .isInstanceOfSatisfying(ResponseStatusException.class,
                         e -> assertThat(e.getStatusCode().value()).isEqualTo(404));
     }
@@ -87,11 +101,11 @@ class ProjectControllerDeleteTest {
     void patchRejectsBlankNameAndEmptyBody() {
         when(mapper.selectById("p1")).thenReturn(project("p1", "旧名"));
         assertThatThrownBy(() -> controller.patch("p1",
-                new ProjectController.PatchProjectRequest(" ", null, null), null))
+                new ProjectController.PatchProjectRequest(" ", null, null), "u-admin", "admin"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("name");
         assertThatThrownBy(() -> controller.patch("p1",
-                new ProjectController.PatchProjectRequest(null, null, null), null))
+                new ProjectController.PatchProjectRequest(null, null, null), "u-admin", "admin"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("至少");
         verify(mapper, never()).updateById(any(ProjectEntity.class));

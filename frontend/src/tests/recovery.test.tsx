@@ -45,6 +45,15 @@ it('只允许版本有效、来源匹配、未交付下游的进行中阶段', (
   expect(recoveryCandidate({...session, pipelineStatus:'paused'}, [{...scheme, created_by:'e1_forward'}, model])).toBeTruthy()
 })
 
+it('A5 仅在有效校验及知识候选已保存后允许恢复', () => {
+  const s = {...session, currentStage:'A5'}
+  const check: IrEnvelope = {...scheme, ir_type:'IR4', created_by:'A4'}
+  const candidate: IrEnvelope = {...scheme, ir_type:'IR5', created_by:'A5'}
+  expect(recoveryCandidate(s,[check,candidate])).toMatchObject({stage:'A5',version:2})
+  expect(recoveryCandidate(s,[candidate])).toBeNull()
+  expect(recoveryCandidate({...s,pipelineStatus:'paused'},[check,candidate])).toBeNull()
+})
+
 function open() {
   render(<ConfigProvider theme={{token:{motion:false}}}><App>
     <RecoverProgress target={target} onRefresh={refresh}/>

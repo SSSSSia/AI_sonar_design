@@ -139,7 +139,10 @@ public class SessionController {
         return ApiResponse.ok(sessionService.allowedEvents(id));
     }
 
-    public record FireEventRequest(String event, String stage, Integer version) {}
+    public record FireEventRequest(String event, String stage, Integer version,
+                                   @com.fasterxml.jackson.annotation.JsonProperty("input_id") String inputId) {
+        public FireEventRequest(String event, String stage, Integer version) { this(event,stage,version,null); }
+    }
     public record ReconcileRequest(String stage, Integer version) {}
 
     /** 复用已落库的当前产物。和 failed 重试分开，不重算，不批准，不写回知识库。 */
@@ -156,7 +159,8 @@ public class SessionController {
     }
 
     @PostMapping("/{id}/events")
-    @PreAuthorize("hasAnyRole('admin','designer')")
+    @PreAuthorize("hasAnyRole('admin','designer') and " +
+            "((#p1.event() == 'FAIL' or #p1.event() == 'STAGE_DONE') == (authentication.name == 'py-engine-worker'))")
     public ApiResponse<DesignSessionEntity> fireEvent(@PathVariable String id, @RequestBody FireEventRequest req,
                                                       @RequestHeader(value = "X-User-Id", required = false) String userId,
                                                       @RequestHeader(value = "X-User-Roles", required = false) String roles) {
@@ -169,6 +173,12 @@ public class SessionController {
             event = PipelineEvent.valueOf(req.event());
         } catch (Exception e) {
             throw new IllegalArgumentException("未知事件: " + req.event());
+        }
+        if (event == PipelineEvent.COMPLETE) {
+            throw new IllegalArgumentException("完成必须经对应阶段结果核对");
+        }
+        if (event == PipelineEvent.FAIL) {
+            return ApiResponse.ok(sessionService.failStage(id, req.stage(), req.inputId()));
         }
         if (event == PipelineEvent.STAGE_DONE) {
             return ApiResponse.ok(sessionService.finishStage(id, req.stage(), req.version(), false));

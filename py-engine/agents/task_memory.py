@@ -131,7 +131,7 @@ def context_losses(ir1: dict, usage: dict) -> tuple[list[dict], tuple[int, ...]]
         after, _ = _dimension_evidence(request, sent)
         fields = [field for field in after if field not in before]
         if fields:
-            part = request[0]
+            part = request[0] or "声学与工况参数"
             lost.setdefault(part, {}).update(dict.fromkeys(fields))
             # Prefer whole source rows, retaining the original offsets and any qualifiers.
             _, preferred = _dimension_evidence(request, original)

@@ -1,6 +1,6 @@
 """Celery 应用（T1.2，D-06/D-05）。
 
-- broker=RabbitMQ；backend=Redis（连接见 app_config）。
+- broker=RabbitMQ，默认结果存 Redis，SONAR_LITE=1 时存 PostgreSQL。
 - 任务队列 sonarcad.echo 绑定 topic 交换机 sonarcad.task（routing_key=task.echo），
   由 Java workflow 在会话 START 事件时投递（对端：workflow/TaskPublisher.java）。
 - 失败任务投递到死信交换机 sonarcad.dlx（queue sonarcad.dlq）隔离，可人工排查重放。
@@ -9,17 +9,64 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import threading
+
 from kombu import Exchange, Queue
 
 from celery import Celery
+from celery.signals import worker_ready
 
 from app_config import (
     CELERY_BROKER_URL,
     CELERY_RESULT_BACKEND,
+    SONAR_LITE,
     TASK_HARD_TIME_LIMIT_S,
     TASK_MAX_RETRIES,
     TASK_SOFT_TIME_LIMIT_S,
 )
+
+logger = logging.getLogger("sonarcad.worker")
+
+if SONAR_LITE:
+    from celery.backends.database import DatabaseBackend
+    from celery.backends.database.session import ResultModelBase, SessionManager
+    from sqlalchemy import text
+
+    # Celery's Settings.result_backend otherwise prioritizes an inherited Redis URL
+    # over the explicit backend passed to Celery(...). Only alter this Python process.
+    os.environ.pop("CELERY_RESULT_BACKEND", None)
+
+    class _ResultSessions(SessionManager):
+        def __init__(self):
+            super().__init__()
+            self._lock = threading.Lock()
+
+        def prepare_models(self, engine):
+            # API and worker may race on first use. The transaction lock is shared by
+            # both processes and released on commit/rollback, not held while tasks run.
+            if self.prepared:
+                return
+            with self._lock:
+                if not self.prepared:
+                    with engine.begin() as conn:
+                        conn.execute(text("SELECT pg_advisory_xact_lock(27391, 1)"))
+                        conn.execute(text("CREATE SCHEMA IF NOT EXISTS sonarcad_results"))
+                        ResultModelBase.metadata.create_all(conn, checkfirst=True)
+                    self.prepared = True
+
+    class PostgresResults(DatabaseBackend):
+        def __init__(self, *args, **kwargs):
+            self._sessions = _ResultSessions()
+            super().__init__(*args, **kwargs)
+            self.session_manager = self._sessions  # Keep Celery's retry invalidation on the same manager.
+
+        def ResultSession(self, session_manager=None):
+            return super().ResultSession(session_manager=session_manager or self._sessions)
+
+        def as_uri(self, include_password=False):
+            return self.url if include_password else "db+postgresql+psycopg://****"
 
 task_exchange = Exchange("sonarcad.task", type="topic", durable=True)
 dead_letter_exchange = Exchange("sonarcad.dlx", type="topic", durable=True)
@@ -30,6 +77,18 @@ celery_app = Celery(
     backend=CELERY_RESULT_BACKEND,
     include=["worker.tasks"],
 )
+
+if SONAR_LITE:
+    celery_app.loader.override_backends = {"db": "worker.celery_app:PostgresResults"}
+    celery_app.conf.update(
+        database_table_schemas={"task": "sonarcad_results", "group": "sonarcad_results"},
+        database_create_tables_at_setup=False,
+        database_engine_options={
+            "connect_args": {"connect_timeout": 5, "options": "-c timezone=UTC -c lock_timeout=10000"},
+            "hide_parameters": True,
+        },
+        result_backend_thread_safe=True,
+    )
 
 celery_app.conf.update(
     task_queues=(
@@ -137,7 +196,20 @@ celery_app.conf.update(
 )
 
 
-from celery.signals import worker_ready  # noqa: E402
+def _cleanup_results():
+    try:
+        celery_app.backend.cleanup()
+    except Exception as exc:
+        logger.warning("任务结果清理失败，下次自动重试 (%s)", type(exc).__name__)
+
+
+@worker_ready.connect
+def schedule_result_cleanup(sender=None, **_kwargs):
+    # SQLAlchemy has no native key expiry. Use Celery's existing worker timer,
+    # including idle periods, without deploying Beat or adding a queue.
+    if SONAR_LITE and sender is not None and sender.app is celery_app:
+        _cleanup_results()
+        sender.timer.call_repeatedly(300, _cleanup_results)
 
 
 @worker_ready.connect
@@ -155,8 +227,6 @@ def start_metrics_endpoint(**_kwargs):
     --pool=solo（现部署形态）下任务在主进程执行，进程内计数可见；若未来改 prefork 池，
     子进程计数不会回流 master，需迁 prometheus_client multiprocess 模式——如实记录，勿静默换池。
     """
-    import logging
-
     from app_config import METRICS_PORT
     from observability.metrics import start_metrics_server
 

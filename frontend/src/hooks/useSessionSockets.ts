@@ -21,16 +21,27 @@ export function useSessionSockets(sids: string[]) {
   useEffect(() => {
     const ids = key ? key.split(',') : []
     if (ids.length === 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const dirty = new Set<string>()
+    const refresh = (sid: string) => {
+      dirty.add(sid)
+      if (timer) return
+      timer = setTimeout(() => {
+        timer = undefined
+        for (const id of dirty) void queryClient.invalidateQueries({ queryKey: ['session', id] })
+        dirty.clear()
+        void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      }, 250)
+    }
     const sockets = ids.map((sid) => {
+      let connected = false
       return new SessionSocket(
         sid,
         () => useAuthStore.getState().token,
         (m) => {
           if (m.type === 'task_progress') {
             useProgressStore.getState().upsert(m.session_id, m.payload)
-            if (['paused','completed','failed'].includes(m.payload.status)) {
-              void queryClient.invalidateQueries({ queryKey: ['session', m.session_id] })
-            }
+            refresh(m.session_id)
           } else if (m.type === 'review_request') {
             // key 与服务端 client_key 同构（T11.1）：登录拉取合并时按 key 去重
             useNotifyStore.getState().add({
@@ -67,11 +78,25 @@ export function useSessionSockets(sids: string[]) {
           }
         },
         (status: SocketStatus, attempt: number) => {
+          if (status === 'connected') {
+            if (connected) {
+              useProgressStore.getState().remove(sid)
+              refresh(sid)
+              for (const kind of ['ir', 'reviews', 'cad-tune']) {
+                void queryClient.invalidateQueries({ queryKey: [kind, sid] })
+              }
+            }
+            connected = true
+          }
           useWsStatusStore.getState().upsert(sid, { status, attempt })
         },
       )
     })
     sockets.forEach((s) => s.connect())
-    return () => sockets.forEach((s) => s.close())
+    return () => {
+      clearTimeout(timer)
+      sockets.forEach((s) => s.close())
+      ids.forEach((id) => useProgressStore.getState().remove(id))
+    }
   }, [key, queryClient])
 }

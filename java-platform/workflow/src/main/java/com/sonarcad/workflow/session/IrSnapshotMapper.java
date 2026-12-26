@@ -37,6 +37,18 @@ public interface IrSnapshotMapper extends BaseMapper<IrSnapshotEntity> {
         """)
     boolean authorizedModelInput(@Param("sid") String sid, @Param("ir2Id") String ir2Id);
 
+    @Select("""
+        SELECT EXISTS (SELECT 1 FROM (
+            SELECT decision, metadata FROM review_records WHERE session_id=#{sid}::uuid AND gate='gate2'
+            ORDER BY decided_at DESC,id DESC LIMIT 1
+        ) r WHERE r.decision='approved'
+            AND (r.metadata#>>'{snapshot_combo,IR2,snapshot_id}')::uuid=#{scheme}::uuid
+            AND (r.metadata#>>'{snapshot_combo,IR3,snapshot_id}')::uuid=#{model}::uuid
+            AND (r.metadata#>>'{snapshot_combo,IR4,snapshot_id}')::uuid=#{validation}::uuid)
+        """)
+    boolean approvedDelivery(@Param("sid") String sid, @Param("scheme") String scheme,
+        @Param("model") String model, @Param("validation") String validation);
+
     /** 下游失效（T2.2，A-12）：只标 invalidated_at 元数据，内容不可变。 */
     @Update("<script>"
             + "UPDATE ir_snapshots SET invalidated_at = now() "

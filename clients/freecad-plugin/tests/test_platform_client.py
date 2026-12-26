@@ -115,11 +115,11 @@ def test_login_and_token_gate(base_url):
 def test_message_and_round_flow(base_url):
     c = Client(base_url)
     c.login("admin", "right")
-    rnd = c.post_message("tid", "加一圈法兰", selection={"kind": "Face"})
+    rnd = c.post_message("tid", "加一圈法兰", selection={"kind": "Face"}, expected_ir3_version=4)
     assert rnd["round_no"] == 1
     method, path, headers, body = _StubHandler.received[-1]
     payload = json.loads(body)
-    assert payload == {"text": "加一圈法兰", "selection": {"kind": "Face"}}
+    assert payload == {"text": "加一圈法兰", "selection": {"kind": "Face"}, "expected_ir3_version": 4}
     assert headers["Authorization"] == "Bearer t-123"
 
 
@@ -155,10 +155,11 @@ def test_upload_manual_multipart(base_url, tmp_path):
     step.write_bytes(b"STEP-BYTES")
     fcstd = tmp_path / "manual.FCStd"
     fcstd.write_bytes(b"FCSTD-BYTES")
-    resp = c.upload_manual("tid", str(step), str(fcstd))
+    resp = c.upload_manual("tid", str(step), str(fcstd), expected_ir3_version=2)
     assert resp["ir_version"] == 3
     _, path, headers, body = _StubHandler.received[-1]
     assert path.endswith("/versions/manual")
+    assert b'name="expected_ir3_version"\r\n\r\n2' in body
     assert headers["Authorization"] == "Bearer t-123"
     assert b'name="fcstd_file"' in body and b"FCSTD-BYTES" in body
 

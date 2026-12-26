@@ -18,6 +18,8 @@ import java.util.Map;
 @EnableWebSocket
 public class WsConfig implements WebSocketConfigurer {
 
+    @org.springframework.beans.factory.annotation.Value("${sonarcad.ws.origins:http://localhost:[*],http://127.0.0.1:[*]}")
+    private String[] origins;
     private final SessionWebSocketHandler handler;
     private final JwtVerifier jwtVerifier;
 
@@ -31,8 +33,8 @@ public class WsConfig implements WebSocketConfigurer {
         // 生产经 nginx /ws/ 前缀转发（保持路径不变）；开发经 vite /ws 代理，两者都保留 /ws 前缀。
         // 验签必须在握手拦截器做：处理器层拒连发生在 101 升级之后，客户端已视为连上。
         registry.addHandler(handler, "/ws/api/v1/ws/sessions/*")
-                .addInterceptors(new TokenHandshakeInterceptor(jwtVerifier))
-                .setAllowedOriginPatterns("*");
+                .addInterceptors(new TokenHandshakeInterceptor(jwtVerifier, handler))
+                .setAllowedOriginPatterns(origins);
     }
 
     /** ?token=JWT 验签失败 → 握手直接拒绝（403/401，客户端建连 future 异常）。 */
@@ -40,7 +42,9 @@ public class WsConfig implements WebSocketConfigurer {
 
         private final JwtVerifier jwtVerifier;
 
-        TokenHandshakeInterceptor(JwtVerifier jwtVerifier) {
+        private final SessionWebSocketHandler handler;
+        TokenHandshakeInterceptor(JwtVerifier jwtVerifier, SessionWebSocketHandler handler) {
+            this.handler = handler;
             this.jwtVerifier = jwtVerifier;
         }
 
@@ -52,7 +56,14 @@ public class WsConfig implements WebSocketConfigurer {
                 token = servlet.getServletRequest().getParameter("token");
             }
             try {
-                attributes.put("sub", jwtVerifier.verify(token));
+                var principal = jwtVerifier.verified(token);
+                String path = request.getURI().getPath();
+                String sid = path.substring(path.lastIndexOf('/')+1);
+                if (!handler.visible(principal, sid)) {
+                    response.setStatusCode(org.springframework.http.HttpStatus.FORBIDDEN);
+                    return false;
+                }
+                attributes.put("principal", principal);
                 return true;
             } catch (Exception e) {
                 response.setStatusCode(org.springframework.http.HttpStatus.UNAUTHORIZED);

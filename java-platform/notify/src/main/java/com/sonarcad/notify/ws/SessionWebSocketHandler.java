@@ -12,6 +12,7 @@ import org.springframework.web.socket.handler.TextWebSocketHandler;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -29,23 +30,47 @@ public class SessionWebSocketHandler extends TextWebSocketHandler {
     private final ConcurrentHashMap<String, Set<WebSocketSession>> subscribers = new ConcurrentHashMap<>();
     private final ObjectMapper mapper = new ObjectMapper();
 
-    public SessionWebSocketHandler() {
+    private final org.springframework.jdbc.core.JdbcTemplate db;
+    public SessionWebSocketHandler(org.springframework.jdbc.core.JdbcTemplate db) { this.db = db; }
+
+    boolean visible(JwtVerifier.Principal user, String sid) {
+        if (user == null || user.subject().isBlank() || user.expiresAt() <= java.time.Instant.now().getEpochSecond())
+            return false;
+        try {
+            return Boolean.TRUE.equals(db.queryForObject(
+                "SELECT can_read_design(?::uuid,?::text)",Boolean.class,user.subject(),sid));
+        } catch (RuntimeException ex) {
+            log.warn("暂时无法核实订阅权限，暂停推送");
+            return false;
+        }
+    }
+
+    private boolean active(WebSocketSession ws) {
+        if (!ws.isOpen()) return false;
+        Object who = ws.getAttributes().get("principal");
+        if (who instanceof JwtVerifier.Principal p && visible(p,sidOf(ws))) return true;
+        try { ws.close(CloseStatus.POLICY_VIOLATION); } catch (IOException ignored) {}
+        return false;
     }
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
-        // 验签已在 TokenHandshakeInterceptor（握手前）完成，此处只登记订阅
-        String sid = sidOf(session);
-        subscribers.computeIfAbsent(sid, k -> new CopyOnWriteArraySet<>()).add(session);
-        log.debug("WS 订阅 sid={}（当前 {} 个订阅者）", sid, subscribers.get(sid).size());
+        if (!active(session)) return;
+        String sid = channel(sidOf(session));
+        subscribers.compute(sid, (k, old) -> {
+            Set<WebSocketSession> set = old == null ? new CopyOnWriteArraySet<>() : old;
+            set.add(session);
+            return set;
+        });
+        log.debug("WS 订阅 sid={}（当前 {} 个订阅者）", sid, subscriberCount(sid));
     }
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-        Set<WebSocketSession> set = subscribers.get(sidOf(session));
-        if (set != null) {
+        subscribers.computeIfPresent(channel(sidOf(session)), (key, set) -> {
             set.remove(session);
-        }
+            return set.isEmpty() ? null : set;
+        });
     }
 
     /** 向会话频道广播；返回实际送达的订阅者数。单 session 加锁发送，避免并发写帧。 */
@@ -56,13 +81,13 @@ public class SessionWebSocketHandler extends TextWebSocketHandler {
         } catch (IOException e) {
             throw new IllegalStateException("WS 消息序列化失败", e);
         }
-        Set<WebSocketSession> set = subscribers.get(sid);
+        Set<WebSocketSession> set = subscribers.get(channel(sid));
         if (set == null || set.isEmpty()) {
             return 0;
         }
         int delivered = 0;
         for (WebSocketSession ws : set) {
-            if (!ws.isOpen()) {
+            if (!active(ws)) {
                 set.remove(ws);
                 continue;
             }
@@ -90,7 +115,7 @@ public class SessionWebSocketHandler extends TextWebSocketHandler {
         int delivered = 0;
         for (Set<WebSocketSession> set : subscribers.values()) {
             for (WebSocketSession ws : set) {
-                if (!ws.isOpen()) {
+                if (!active(ws)) {
                     set.remove(ws);
                     continue;
                 }
@@ -109,8 +134,14 @@ public class SessionWebSocketHandler extends TextWebSocketHandler {
     }
 
     public int subscriberCount(String sid) {
-        Set<WebSocketSession> set = subscribers.get(sid);
+        Set<WebSocketSession> set = subscribers.get(channel(sid));
         return set == null ? 0 : set.size();
+    }
+
+    // UI uses compact IDs, while JDBC's outbox returns hyphenated UUIDs.
+    // Normalize only the subscription key, never the payload or access-control input.
+    private static String channel(String sid) {
+        return sid.replace("-", "").toLowerCase(Locale.ROOT);
     }
 
     private String sidOf(WebSocketSession session) {

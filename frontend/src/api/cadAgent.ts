@@ -77,9 +77,11 @@ export function listParamProposals(sid: string, status?: 'proposed' | 'applied' 
     `/cad-agent/sessions/${sid}/param-proposals`, status ? { status } : undefined)
 }
 
-export function confirmParamProposals(sid: string, proposal_ids: string[]) {
+type CadBaseline = { expected_ir2_version: number; expected_ir3_version: number }
+
+export function confirmParamProposals(sid: string, proposal_ids: string[], baseline: CadBaseline) {
   return post<{ applied: number; ir2_version: number; invalidated: string[]; redispatched: boolean }>(
-    `/cad-agent/sessions/${sid}/param-proposals/confirm`, { proposal_ids })
+    `/cad-agent/sessions/${sid}/param-proposals/confirm`, { proposal_ids, ...baseline })
 }
 
 export function ignoreParamProposal(proposalId: string) {
@@ -87,7 +89,7 @@ export function ignoreParamProposal(proposalId: string) {
 }
 
 /** E1 正向参数更新（T12.2）：文档→CAD，仅 paused@gate2 可发起。 */
-export function updateParameter(sid: string, pid: string, body: { value: number; reason?: string }) {
+export function updateParameter(sid: string, pid: string, body: CadBaseline & { value: number; reason?: string }) {
   return post<{
     ir2_version: number
     param_id: string

@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from api.authz import require_user, require_writer, require_admin
 from kb import parsers
-from storage import kb_store
+from storage import kb_cleanup, kb_store
 
 logger = logging.getLogger("sonarcad.kb")
 
@@ -55,7 +55,7 @@ def upload_document(
     if base_id is not None and kb_store.get_base(base_id) is None:
         raise HTTPException(status_code=404, detail=f"目标知识库不存在: {base_id}")
 
-    filename = file.filename or "unnamed"
+    filename = (file.filename or "unnamed").replace("\\", "/").rsplit("/", 1)[-1]
     try:
         fmt = parsers.detect_format(filename)
     except parsers.UnsupportedFormatError as exc:
@@ -75,10 +75,21 @@ def upload_document(
     if base_id is not None:
         kb_store.add_docs_to_base(base_id, [doc_id], added_by=uploaded_by)
         kb_scope.invalidate()
-    object_store.upload_bytes(
-        data, BUCKET_KB_DOCS, doc["object_key"],
-        content_type=file.content_type or "application/octet-stream",
-    )
+    try:
+        with kb_cleanup.exclusive(doc_id):
+            if kb_store.get_document(doc_id) is None:
+                raise HTTPException(status_code=409, detail="文档已删除，请重新上传")
+            object_store.upload_bytes(
+                data, BUCKET_KB_DOCS, doc["object_key"],
+                content_type=file.content_type or "application/octet-stream",
+            )
+    except kb_cleanup.Busy as exc:
+        raise HTTPException(status_code=409, detail="文档正在处理，请刷新") from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        kb_store.update_document(doc_id, status="failed", error="原件存储失败，请删除后重新上传")
+        raise HTTPException(status_code=503, detail="原件存储失败，请删除后重新上传") from exc
 
     try:
         import app_config
@@ -136,46 +147,34 @@ def get_document(doc_id: str) -> dict:
 
 @router.delete("/documents/{doc_id}")
 def delete_document(doc_id: str, user: str = Depends(require_admin)) -> dict:
-    """删除文档并同步清理（§6 ⑦）：MinIO 原件 + chunks/extractions（级联）+ 向量/图谱挂载点 + 归属行。"""
-    from storage import object_store
-
-    doc = kb_store.get_document(doc_id)
-    if doc is None:
-        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
-    cleanup: dict = {"minio": False, "vectors": "skipped", "graph": "skipped"}
-    try:
-        # Legacy uploads recorded kb/<filename> but wrote <doc_id>/<filename>.
-        key = doc["object_key"]
-        if key == f"kb/{doc['filename']}":
-            key = f"{doc_id}/{doc['filename']}"
-        object_store.remove_object(doc["bucket"], key)
-        cleanup["minio"] = True
-    except Exception as exc:
-        logger.warning("KB 原件删除失败 doc_id=%s: %s", doc_id, exc)
-        cleanup["minio"] = f"failed: {exc}"
-
-    # 向量与图谱挂载点清理（模块缺失/不可达则如实标注，§6 ⑦）
-    try:
-        from kb import index_build
-
-        cleanup["vectors"] = index_build.delete_doc_vectors(doc_id)
-    except ImportError:
-        pass
-    except Exception as exc:
-        cleanup["vectors"] = f"failed: {exc}"
-    try:
-        from storage import neo4j_store
-
-        store = neo4j_store.Neo4jStore()
-        if store.available():
-            cleanup["graph"] = store.deprecate_by_source_doc(doc_id)
-    except Exception as exc:
-        cleanup["graph"] = f"failed: {exc}"
-
-    kb_store.delete_document(doc_id)
+    """先提交档案删除和外部清单，再执行可恢复清理。"""
     from storage import kb_scope
+
+    try:
+        deleted = kb_store.delete_document(doc_id)
+    except kb_cleanup.Busy as exc:
+        raise HTTPException(status_code=409, detail="文档正在上传或构建索引，请稍后重试") from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
     kb_scope.invalidate()
-    return {"doc_id": doc_id, "deleted": True, "cleanup": cleanup}
+    try:
+        return {"deleted": True, **kb_cleanup.retry(doc_id)}
+    except Exception as exc:
+        logger.warning("文档已删除，清理状态待核对 doc_id=%s error=%s", doc_id, type(exc).__name__)
+        return {"doc_id": doc_id, "deleted": True, "cleanup": {}, "remaining": None}
+
+
+@router.get("/document-cleanups")
+def document_cleanups(user: str = Depends(require_admin)) -> dict:
+    return {"pending": kb_cleanup.pending()}
+
+
+@router.post("/document-cleanups/{doc_id}/retry")
+def retry_cleanup(doc_id: str, user: str = Depends(require_admin)) -> dict:
+    try:
+        return kb_cleanup.retry(doc_id)
+    except kb_cleanup.Busy as exc:
+        raise HTTPException(status_code=409, detail="正在清理此文档，请稍后刷新") from exc
 
 
 # ----------------------------------------------------------------------

@@ -35,7 +35,7 @@ public class ReviewController {
      * 与裁决时刻最新版本不符时 409 SNAPSHOT_STALE（旧页面不能批准新模型）。
      * T15.6/C-0（ADR-014 §5）：exceptionGranted/exceptionReason = IR4 overall=fail 时的显式人工例外
      * （必填且仅 fail 可携带）；expectedIr4Version = IR4 并发条件（防批准冻结进过期校验报告）。
-     * 全部可选字段：缺省（旧客户端/脚本）保持现行为——但 fail 静默批准自此被 409 拒绝（政策收口）。
+     * 审批须绑定所见快照版本；批准模型还需绑定校验版本。
      */
     public record DecideRequest(String decision, List<Object> annotations, String reworkStage,
                                 String kbId, Integer expectedSnapshotVersion,
@@ -44,13 +44,19 @@ public class ReviewController {
     }
 
     @PostMapping("/{gate}")
-    @PreAuthorize("hasAnyRole('admin','reviewer')")
+    @PreAuthorize("hasAnyRole('admin','reviewer') and @sessionAccess.canRead(authentication,#p0)")
     public ApiResponse<Map<String, Object>> decide(@PathVariable String sid,
                                                    @PathVariable String gate,
                                                    @RequestBody DecideRequest req,
                                                    @RequestHeader(value = "X-User-Id", required = false) String reviewerId) {
         if (req == null || req.decision() == null || req.decision().isBlank()) {
             throw new IllegalArgumentException("decision 不能为空（approved|rejected）");
+        }
+        if (req.expectedSnapshotVersion() == null || req.expectedSnapshotVersion() < 1 ||
+                ("gate2".equals(gate) && "approved".equals(req.decision())
+                 && (req.expectedIr4Version() == null || req.expectedIr4Version() < 1))) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.CONFLICT, "缺少本次审阅所见版本，请刷新并重新核对");
         }
         Map<String, Object> result = reviewService.decide(
                 sid, gate, req.decision(), req.annotations(), req.reworkStage(), req.kbId(),
@@ -67,7 +73,7 @@ public class ReviewController {
     }
 
     @GetMapping
-    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer')")
+    @PreAuthorize("hasAnyRole('admin','designer','reviewer','viewer') and @sessionAccess.canRead(authentication,#p0)")
     public ApiResponse<List<Map<String, Object>>> list(@PathVariable String sid) {
         List<ReviewRecordEntity> records = reviewService.list(sid);
         Map<String, String> names = reviewService.reviewerNames(records);

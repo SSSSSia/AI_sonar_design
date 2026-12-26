@@ -9,7 +9,7 @@ export function useSessionSnapshots(session: DesignSession | undefined, canRetry
   const id = session?.id
   const stage = session?.currentStage
   const status = session?.pipelineStatus
-  const active = (status === 'running' || status === 'paused') && stage && /^A[1-4]$/.test(stage)
+  const active = (status === 'running' || status === 'paused') && stage && /^A[1-5]$/.test(stage)
     ? Number(stage[1]) : null
   // 已归档、失败或旧版阶段不假定快照连续存在。
   const limit = active ?? (status === 'pending' ? 0 : stage === 'gate1' ? 2 : stage === 'gate2' ? 4 : 5)
@@ -54,6 +54,7 @@ export function useSessionSnapshots(session: DesignSession | undefined, canRetry
     snapshots,
     failed: [...heads, ...later, ...bodies].some(q => q.isError),
     canRecover: checkLater && later.every(q => q.isSuccess && !q.data),
+    missingIr3: heads[3]?.isSuccess && !heads[3].data,
     checkedIr4: heads[4]?.isSuccess && (!heads[4].data || bodies[4].isSuccess),
   }
 }

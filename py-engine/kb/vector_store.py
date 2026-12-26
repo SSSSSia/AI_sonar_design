@@ -49,6 +49,11 @@ class ChunkVectorStore:
             self._client = psycopg.connect(dsn, row_factory=dict_row)
         return self._client
 
+    def close(self):
+        if self._client is not None:
+            self._client.close()
+            self._client = None
+
     def available(self) -> bool:
         owned = self._client is None
         try:
@@ -128,7 +133,7 @@ class ChunkVectorStore:
         return len(rows)
 
     def delete_doc(self, doc_id: str) -> int:
-        """删除该 doc 全部向量；表/库不可用如实返回 0（对齐旧 Milvus has_collection 行为）。"""
+        """仅在表或数据确实不存在时返回 0；断连等异常交给调用者登记补偿。"""
         try:
             client = self._get_client()
             with client.cursor() as cur:
@@ -148,9 +153,6 @@ class ChunkVectorStore:
             return n
         except pg_errors.UndefinedTable:
             return 0  # 集合从未写入过=无行可删（语义同旧版 has_collection False）
-        except Exception as exc:
-            logger.warning("向量删除失败（如实降级）: %s", exc)
-            return 0
 
     def search(self, query_vector: list[float], top_k: int = 5,
                doc_ids: list[str] | None = None) -> list[dict[str, Any]]:

@@ -128,15 +128,16 @@ def _binding(item: dict) -> re.Pattern | None:
 
 def _in_quote(binding: re.Pattern, snippet: str, quote: str) -> bool:
     """在原片段上保留单位、范围检查，同时只接受同一引文范围内的匹配。"""
-    if not quote:
-        return binding.search(snippet) is not None
-    start = snippet.find(quote)
+    from solver.requirements import restricted
+    start = snippet.find(quote) if quote else 0
     while start >= 0:
-        match = binding.search(snippet, start)
-        if not match:
-            return False
-        if match.end() <= start + len(quote):
-            return True
+        for match in binding.finditer(snippet, start):
+            if quote and match.end() > start + len(quote):
+                break
+            if not restricted(snippet, match.start(), match.end()):
+                return True
+        if not quote:
+            break
         start = snippet.find(quote, start + 1)
     return False
 

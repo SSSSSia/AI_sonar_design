@@ -1,11 +1,4 @@
-"""任务定义（T1.2 worker 骨架 / T1.3 起 A1–A3 固定管线任务注册处）。
-
-- sonarcad.echo：T1.2 全链路验证载体（保留作联通性调试）。
-- sonarcad.a1：A1 需求解析——读 IR0 快照 → A1Agent → IR1 快照（A-04/A-12）→ 会话 COMPLETE。
-  （T1.4/T1.5 的 a2/a3 任务按同模式追加；固定管线由编排层驱动，A-01）
-
-失败路径：回话 FAIL + 异常上抛（如实，A-16）；重试上限 A-13。
-"""
+"""工作流派发的 A1–A5 绑定输入版本。已提交的结果用 STAGE_DONE 通知，禁止再次计算。"""
 
 from __future__ import annotations
 
@@ -20,7 +13,7 @@ from celery.exceptions import Reject
 from app_config import SERVICE_AUTH_HEADERS, TASK_MAX_RETRIES, WORKFLOW_BASE_URL
 from worker.celery_app import celery_app
 from observability import agent_trace
-from storage import rework
+from storage import rework, stage_delivery
 
 logger = logging.getLogger("sonarcad.worker")
 
@@ -44,17 +37,22 @@ def _callback_failure(resp: httpx.Response, *, notify: bool = False) -> str | No
 
 
 def _fire_session_event(session_id: str, event: str, *, stage: str | None = None,
-                        version: int | None = None) -> bool:
+                        version: int | None = None, input_id: str | None = None) -> bool:
     """只有建连失败时可短暂重试。STAGE_DONE 可能派发下一个任务，不能重复提交。
 
     计算结果与状态推进分别留痕。响应缺失时不抛入任务的 FAIL 分支，以免覆盖已推进的状态。
     """
     payload = {"event": event}
     if event == "STAGE_DONE":
-        if stage not in ("A1", "A2", "A3", "A4") or type(version) is not int or version < 1:
+        if stage not in ("A1", "A2", "A3", "A4", "A5") or type(version) is not int or version < 1:
             logger.error("session %s 完成事件缺少有效阶段或产物版本，未发送", session_id)
             return False
         payload.update(stage=stage, version=version)
+    elif event == "FAIL":
+        if stage not in ("A1", "A2", "A3", "A4", "A5") or not input_id:
+            logger.error("session %s 缺少失败阶段的输入版本，未发送", session_id)
+            return False
+        payload.update(stage=stage, input_id=input_id)
     for attempt in range(3):
         try:
             resp = httpx.post(
@@ -211,24 +209,66 @@ def _agent_stage(stage: str):
     return deco
 
 
+class CallbackUnconfirmed(RuntimeError):
+    """产物已保存，工作流暂未确认推进。不能上报计算失败或重新执行模型。"""
+
+
+def _complete(sid: str, stage: str, version: int) -> None:
+    if not _fire_session_event(sid, "STAGE_DONE", stage=stage, version=version):
+        raise CallbackUnconfirmed(f"{stage} v{version} 快照已保存，等待工作流对账")
+
+
+def _report_failure(job, exc: Exception) -> None:
+    send_failure = job.fail()
+    logger.exception("%s 任务失败 session=%s", job.stage, job.sid)
+    _publish_log(job.sid, "error", f"{job.stage} 失败：{exc}")
+    if send_failure:
+        _fire_session_event(job.sid, "FAIL", stage=job.stage, input_id=job.input_id)
+    else:
+        _publish_log(job.sid, "warn", "复验未完成，已返回审阅关②，可核对参数后重试。")
+
+
 def _review_bound(stage: str):
-    """兼容首次派发。带 review_id 的消息只能作用于裁决绑定的输入。"""
+    """首派按输入、返工按裁决绑定。消息 ID 与 workflow_outbox.id 对应。"""
     def decorate(fn):
         @functools.wraps(fn)
-        def invoke(self, session_id: str, review_id: str | None = None):
-            if review_id is None:
-                return fn(self, session_id)
-            if not isinstance(review_id, str) or not review_id.strip():
-                raise ValueError("返工裁决号不能为空")
-            job = rework.Rework(session_id, stage, review_id)
+        def invoke(self, session_id: str, review_id: str | None = None,
+                   input_id: str | None = None, ir2_id: str | None = None):
+            task_id = getattr(self.request, "id", None)
+            outcome = "failed"
+            logger.info("task_id=%s session=%s stage=%s input_id=%s review=%s",
+                        task_id, session_id, stage, input_id, review_id)
             try:
-                with rework.claim(job) as (data, revision):
-                    _publish_log(session_id, "info", f"{stage} 使用返工裁决 {review_id[:8]}，请复核新产物")
-                    return fn(self, session_id, job=job, data=data, revision=revision)
+                if review_id is not None:
+                    if not isinstance(review_id, str) or not review_id.strip():
+                        raise ValueError("返工裁决号不能为空")
+                    if stage not in ("A1", "A2", "A3") or input_id is not None or ir2_id is not None:
+                        raise ValueError("无效的返工消息")
+                    job = rework.Rework(session_id, stage, review_id)
+                    with rework.claim(job) as (data, revision):
+                        _publish_log(session_id, "info", f"{stage} 使用返工裁决 {review_id[:8]}，请复核新产物")
+                        result = fn(self, session_id, job=job, data=data, revision=revision)
+                elif stage == "A3":
+                    result = fn(self, session_id, input_id=input_id)
+                else:
+                    with stage_delivery.claim(session_id, stage, input_id, ir2_id) as job:
+                        if job.existing_version is not None:
+                            _complete(session_id, stage, job.existing_version)
+                            outcome = "reconciled"
+                            return {"session_id": session_id, "skipped": True,
+                                    "reconciled": True, "version": job.existing_version}
+                        data = job.inputs["IR" + str(int(stage[1]) - 1)]
+                        result = fn(self, session_id, job=job, data=data)
+                outcome = "skipped" if result.get("skipped") else "completed"
+                return result
             except rework.Superseded:
-                logger.info("忽略已过期、重复或执行中的返工 session=%s stage=%s review=%s",
-                            session_id, stage, review_id)
+                outcome = "skipped"
                 return {"session_id": session_id, "skipped": True, "review_id": review_id}
+            except CallbackUnconfirmed:
+                outcome = "callback_unconfirmed"
+                raise
+            finally:
+                logger.info("task_id=%s session=%s stage=%s outcome=%s", task_id, session_id, stage, outcome)
         return invoke
     return decorate
 
@@ -253,21 +293,14 @@ def _a5_trace(ir5: dict, session_id: str) -> list[dict]:
 
 @shared_task(bind=True, name="sonarcad.echo", max_retries=TASK_MAX_RETRIES)
 def echo_task(self, session_id: str, payload: str = "") -> dict:
-    """骨架验证任务：原样回显 payload，成功驱动会话 COMPLETE，失败 FAIL。"""
-    try:
-        result = {"session_id": session_id, "echo": payload, "worker": self.request.hostname}
-        _fire_session_event(session_id, "COMPLETE")
-        return result
-    except Exception as exc:
-        logger.exception("echo 任务失败 session=%s", session_id)
-        _fire_session_event(session_id, "FAIL")
-        raise
+    """调试队列仅回显，不能改变设计会话状态。"""
+    return {"session_id": session_id, "echo": payload, "worker": self.request.hostname}
 
 
 @shared_task(bind=True, name="sonarcad.a1", max_retries=TASK_MAX_RETRIES)
 @_review_bound("A1")
 @_agent_stage("A1")
-def a1_task(self, session_id: str, *, job=None, data=None, revision="") -> dict:
+def a1_task(self, session_id: str, *, job, data, revision="") -> dict:
     """A1 需求解析：IR0 → IR1。重试语义：LLM/检索瞬时故障可重试（上限 A-13）。
 
     PHASE-006 会话选库：kb_ids 非空 → 定向检索；空 → Agent 库路由自主圈定（依据留痕 IR1.kb_selection）。
@@ -279,13 +312,9 @@ def a1_task(self, session_id: str, *, job=None, data=None, revision="") -> dict:
         from llm.adapter import llm_adapter
         from storage import ir_store, session_meta
 
-        # 任务开始即标记阶段（运行中/失败归位正确，RETRY 按此重派）
-        if not job:
-            ir_store.update_stage(session_id, "A1")
-
-        ir0 = data if job else ir_store.get_latest_snapshot(session_id, "IR0")
-        if ir0 is None:
+        if data is None:
             raise RuntimeError(f"session {session_id} 缺少 IR0 快照，无法执行 A1")
+        ir0 = ir_store.effective_ir0_for_retrieval(session_id, data)
         kb_ids = session_meta.get_kb_ids(session_id, strict=True)
         svc = get_knowledge_service()
         # T14.8（审查问题 9c）：auto 模式选库**先于检索**——用 IR0 需求文本逐库探测
@@ -328,7 +357,7 @@ def a1_task(self, session_id: str, *, job=None, data=None, revision="") -> dict:
 
         from services import design_memory
         ir1 = design_memory.record_selection(ir0, ir1)
-        version = job.save(ir1) if job else ir_store.save_snapshot(session_id, "IR1", ir1, created_by="A1")
+        version = job.save(ir1)
         # 产物落库后前端可能先完成对账，不能再把 current_stage 写回刚结束的阶段。
         _notify_ir_updated(session_id, "IR1", version)
         trace = ir1.get("retrieval_trace", [])
@@ -338,17 +367,13 @@ def a1_task(self, session_id: str, *, job=None, data=None, revision="") -> dict:
             _publish_log(session_id, "warn" if pending else "info",
                          f"检索补查 {extra} 次，{pending} 项未定位原文，请在方案审阅时核对。")
         _publish_log(session_id, "ok", f"A1 完成：IR1 v{version}（{len(ir1.get('sub_queries', []))} 条子查询）")
-        _fire_session_event(session_id, "STAGE_DONE", stage="A1", version=version)
-        return {"session_id": session_id, "ir": "IR1", "version": version}
     except rework.Superseded:
         raise
     except Exception as exc:
-        if job and not job.current():
-            raise rework.Superseded from exc
-        logger.exception("a1 任务失败 session=%s", session_id)
-        _publish_log(session_id, "error", f"A1 失败：{exc}")
-        _fire_session_event(session_id, "FAIL")
+        _report_failure(job, exc)
         raise
+    _complete(session_id, "A1", version)
+    return {"session_id": session_id, "ir": "IR1", "version": version}
 
 
 def _kb_name(kb_id: str) -> str:
@@ -373,19 +398,13 @@ def _probe_queries(ir0: dict) -> list[str]:
 @shared_task(bind=True, name="sonarcad.a2", max_retries=TASK_MAX_RETRIES)
 @_review_bound("A2")
 @_agent_stage("A2")
-def a2_task(self, session_id: str, *, job=None, data=None, revision="") -> dict:
+def a2_task(self, session_id: str, *, job, data, revision="") -> dict:
     """A2 方案生成：IR1 → IR2。公式参数由 solver 计算（A-07），LLM 仅文档组织。"""
     try:
         from agents.a2_scheme.agent import A2Agent
-        from ir_contract import IrContractError
         from llm.adapter import llm_adapter
-        from storage import ir_store
 
-        # 任务开始即标记阶段（运行中/失败归位正确，RETRY 按此重派）
-        if not job:
-            ir_store.update_stage(session_id, "A2")
-
-        ir1 = data if job else ir_store.get_latest_snapshot(session_id, "IR1")
+        ir1 = data
         if ir1 is None:
             raise RuntimeError(f"session {session_id} 缺少 IR1 快照，无法执行 A2")
         _publish_log(session_id, "info", "A2 开始：由 IR1 生成参数方案（公式参数走 solver 计算）")
@@ -398,7 +417,7 @@ def a2_task(self, session_id: str, *, job=None, data=None, revision="") -> dict:
 
         from services import design_memory
         ir2 = design_memory.compare(ir1, ir2)
-        version = job.save(ir2) if job else ir_store.save_snapshot(session_id, "IR2", ir2, created_by="A2")
+        version = job.save(ir2)
         _record_trace(session_id, lambda: _a2_trace(ir2, session_id))
         _notify_ir_updated(session_id, "IR2", version)
         if ir2.get("task_memory", {}).get("context_gaps"):
@@ -406,29 +425,25 @@ def a2_task(self, session_id: str, *, job=None, data=None, revision="") -> dict:
         if ir2.get("parameter_reviews"):
             _publish_log(session_id, "warn", f"有 {len(ir2['parameter_reviews'])} 项参数待核对，请查看方案审阅。")
         _publish_log(session_id, "ok", f"A2 完成：IR2 v{version}（{len(ir2['parameters'])} 参数，四件套齐全）")
-        _fire_session_event(session_id, "STAGE_DONE", stage="A2", version=version)
-        return {"session_id": session_id, "ir": "IR2", "version": version}
     except rework.Superseded:
         raise
     except Exception as exc:
-        if job and not job.current():
-            raise rework.Superseded from exc
-        logger.exception("a2 任务失败 session=%s", session_id)
-        _publish_log(session_id, "error", f"A2 失败：{exc}")
-        _fire_session_event(session_id, "FAIL")
+        _report_failure(job, exc)
         raise
+    _complete(session_id, "A2", version)
+    return {"session_id": session_id, "ir": "IR2", "version": version}
 
 
 @shared_task(bind=True, name="sonarcad.a3", max_retries=0)
 @_review_bound("A3")
-def a3_task(self, session_id: str, *, job=None, data=None, revision="") -> dict:
+def a3_task(self, session_id: str, *, job=None, data=None, revision="", input_id=None) -> dict:
     """A3 内部修复有界。首派与返工都先核对所属输入，已完成的消息不重新生成。"""
     from storage import a3_delivery
 
     if job is not None:
         return _run_a3(self, session_id, job, data, revision)
     try:
-        with a3_delivery.claim_initial(session_id) as (initial, ir2):
+        with a3_delivery.claim_initial(session_id, input_id) as (initial, ir2):
             return _run_a3(self, session_id, initial, ir2, "")
     except rework.Superseded:
         logger.info("忽略已过期、重复或执行中的 A3 首派 session=%s", session_id)
@@ -475,7 +490,7 @@ def _run_a3(self, session_id, job, ir2, revision):
         logger.exception("a3 任务失败 session=%s", session_id)
         _publish_log(session_id, "error", f"A3 失败：{exc}")
         if send_failure:
-            _fire_session_event(session_id, "FAIL")
+            _fire_session_event(session_id, "FAIL", stage="A3", input_id=job.input_id)
         else:
             _publish_log(session_id, "warn", "正向更新建模未完成，已返回审阅关②，可核对参数后重试。")
         raise
@@ -485,13 +500,14 @@ def _run_a3(self, session_id, job, ir2, revision):
     _notify_ir_updated(session_id, "IR3", version)
     step = ir3["step_file"]
     _publish_log(session_id, "ok", f"A3 完成：IR3 v{version}（STEP 已落 MinIO：{step['object_key']}）")
-    _fire_session_event(session_id, "STAGE_DONE", stage="A3", version=version)
+    _complete(session_id, "A3", version)
     return {"session_id": session_id, "ir": "IR3", "version": version}
 
 
 @shared_task(bind=True, name="sonarcad.a4", max_retries=TASK_MAX_RETRIES)
+@_review_bound("A4")
 @_agent_stage("A4")
-def a4_task(self, session_id: str) -> dict:
+def a4_task(self, session_id: str, *, job, data) -> dict:
     """A4 合规校验：IR2 + IR3 → IR4（纯确定性，无 LLM；A-09 只出报告不改参数）。
 
     编排接线（T2.2）：A4 完成由 workflow 在 STAGE_DONE 分支暂停 gate2 人工裁决。
@@ -499,13 +515,7 @@ def a4_task(self, session_id: str) -> dict:
     try:
         from agents.a4_validation.agent import A4Agent
         from ir_contract import IrContractError
-        from storage import ir_store
-
-        # 任务开始即标记阶段（运行中/失败归位正确，RETRY 按此重派）
-        ir_store.update_stage(session_id, "A4")
-
-        ir2 = ir_store.get_latest_snapshot(session_id, "IR2")
-        ir3 = ir_store.get_latest_snapshot(session_id, "IR3")
+        ir2, ir3 = job.inputs["IR2"], data
         if ir2 is None:
             raise RuntimeError(f"session {session_id} 缺少 IR2 快照，无法执行 A4")
         if ir3 is None:
@@ -516,7 +526,7 @@ def a4_task(self, session_id: str) -> dict:
         except IrContractError as exc:
             raise RuntimeError(f"A4 输出未过 IR4 契约: {exc}") from exc
 
-        version = ir_store.save_snapshot(session_id, "IR4", ir4, created_by="A4")
+        version = job.save(ir4)
         _record_trace(session_id, lambda: _a4_trace(ir4, ir2, session_id))
         _notify_ir_updated(session_id, "IR4", version)
         issues = ir4.get("issues") or []
@@ -524,21 +534,22 @@ def a4_task(self, session_id: str) -> dict:
         n_warn = sum(1 for i in issues if i.get("severity") == "warning")
         level = "error" if ir4.get("overall") == "fail" else "ok"
         _publish_log(session_id, level, f"A4 完成：IR4 v{version}（overall={ir4.get('overall', '—')}，error={n_err} warning={n_warn}）")
-        _fire_session_event(session_id, "STAGE_DONE", stage="A4", version=version)
-        return {"session_id": session_id, "ir": "IR4", "version": version}
-    except Exception as exc:
-        logger.exception("a4 任务失败 session=%s", session_id)
-        _publish_log(session_id, "error", f"A4 失败：{exc}")
-        _fire_session_event(session_id, "FAIL")
+    except rework.Superseded:
         raise
+    except Exception as exc:
+        _report_failure(job, exc)
+        raise
+    _complete(session_id, "A4", version)
+    return {"session_id": session_id, "ir": "IR4", "version": version}
 
 
 @shared_task(bind=True, name="sonarcad.a5", max_retries=0)
+@_review_bound("A5")
 @_agent_stage("A5")
-def a5_task(self, session_id: str) -> dict:
+def a5_task(self, session_id: str, *, job, data) -> dict:
     """A5 知识沉淀：IR1 + IR2 + IR4 → IR5（pending 候选，A-10 绝不直接写图谱）。
 
-    链尾任务：完成后发 COMPLETE 终止管线（gate2 批准后由 workflow 派发，T2.2）。
+    链尾任务：完成后与其他阶段一样发带版本的 STAGE_DONE，支持按已保存产物恢复。
     知识回写走 /knowledge/writeback（人工确认后），不在本任务内。
     重试为 0：候选生成失败多为输入快照缺失，重试无意义。
     """
@@ -547,15 +558,9 @@ def a5_task(self, session_id: str) -> dict:
         from ir_contract import IrContractError
         from knowledge.service import get_knowledge_service
         from llm.adapter import llm_adapter
-        from storage import ir_store
         from storage.neo4j_store import Neo4jStore
 
-        # 任务开始即标记阶段（运行中/失败归位正确，RETRY 按此重派）
-        ir_store.update_stage(session_id, "A5")
-
-        ir1 = ir_store.get_latest_snapshot(session_id, "IR1")
-        ir2 = ir_store.get_latest_snapshot(session_id, "IR2")
-        ir4 = ir_store.get_latest_snapshot(session_id, "IR4")
+        ir1, ir2, ir4 = job.inputs["IR1"], job.inputs["IR2"], data
         if ir2 is None:
             raise RuntimeError(f"session {session_id} 缺少 IR2 快照，无法执行 A5")
         if ir4 is None:
@@ -572,8 +577,8 @@ def a5_task(self, session_id: str) -> dict:
         try:
             # T14.8（审查问题 10）：候选绑定来源版本（旧报告对应的参数不能借新报告入库）
             source_refs = {
-                "ir2_version": ir_store.get_latest_version(session_id, "IR2"),
-                "ir4_version": ir_store.get_latest_version(session_id, "IR4"),
+                "ir2_version": job.versions["IR2"],
+                "ir4_version": job.versions["IR4"],
             }
             ir5 = A5Agent(
                 llm=llm_adapter, kb=get_knowledge_service(), graph=graph,
@@ -581,21 +586,20 @@ def a5_task(self, session_id: str) -> dict:
         except IrContractError as exc:
             raise RuntimeError(f"A5 输出未过 IR5 契约: {exc}") from exc
 
-        version = ir_store.save_snapshot(session_id, "IR5", ir5, created_by="A5")
+        version = job.save(ir5)
         _record_trace(session_id, lambda: _a5_trace(ir5, session_id))
-        ir_store.update_stage(session_id, "A5")
         _notify_ir_updated(session_id, "IR5", version)
         _publish_log(session_id, "ok", f"A5 完成：IR5 v{version}（{len(ir5['candidates'])} 条候选待人工确认）")
-        _fire_session_event(session_id, "COMPLETE")
-        return {
-            "session_id": session_id, "ir": "IR5", "version": version,
-            "candidates": len(ir5["candidates"]),
-        }
-    except Exception as exc:
-        logger.exception("a5 任务失败 session=%s", session_id)
-        _publish_log(session_id, "error", f"A5 失败：{exc}")
-        _fire_session_event(session_id, "FAIL")
+    except rework.Superseded:
         raise
+    except Exception as exc:
+        _report_failure(job, exc)
+        raise
+    _complete(session_id, "A5", version)
+    return {
+        "session_id": session_id, "ir": "IR5", "version": version,
+        "candidates": len(ir5["candidates"]),
+    }
 
 
 @shared_task(bind=True, name="sonarcad.kb_extract", max_retries=0)

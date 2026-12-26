@@ -8,9 +8,16 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTEST_CASES = (
+    "tests/test_kb_cleanup.py",
+    "tests/test_project_access.py",
+    "tests/test_stage_delivery.py",
+    "tests/test_retrieval_guardrails.py",
+    "tests/test_cad_revision.py",
+    "tests/test_cad_execution.py",
     "tests/test_parameter_policy.py",
     "tests/test_t115_docx.py",
     "tests/test_live_towfish_report.py",
@@ -27,6 +34,8 @@ PYTEST_CASES = (
     "tests/test_t155_thickness.py",
     "tests/test_business_route.py",
     "tests/test_startup_guard.py",
+    "tests/test_lite_results.py",
+    "tests/test_t121_backoff.py",
     "tests/test_design_memory.py",
     "tests/test_context_budget.py",
     "tests/test_a3_step_feedback.py",
@@ -65,12 +74,23 @@ PYTEST_CASES = (
     "tests/test_eval_replay.py",
     "tests/test_eval_cad.py",
 )
-JAVA_CASES = "DesignerPreferencesControllerTest,ProjectMemoryServiceTest,SessionControllerAttachmentValidationTest,ReviewServiceDecisionTest,ReviewServiceComboTest,SessionGateDispatchTest,PipelineStateMachineTest"
+JAVA_CASES = "OutboxDispatchTest,SessionVisibilityTest,IrSnapshotVersionTest,TraceControllerTest,DesignerPreferencesControllerTest,ProjectMemoryServiceTest,SessionControllerAttachmentValidationTest,ReviewServiceDecisionTest,ReviewServiceComboTest,SessionGateDispatchTest,PipelineStateMachineTest"
 
 
 def check(path: Path, *args: str) -> None:
     print(f"\n[{path.name}] {args[0]} {args[1]}", flush=True)
-    result = subprocess.run(args, cwd=path)
+    env = os.environ.copy()
+    if path.name == "py-engine":
+        # Offline checks must never discover the developer DB or wait on its sockets.
+        # libpq rejects an unknown option before making any network connection.
+        env.update(DATABASE_URL="postgresql://localhost/offline?sonar_offline=1",
+                   PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONUTF8="1")
+    if path.name == "py-engine" and "pytest" in args and os.name == "nt":
+        # Long Windows profile paths break the simulated object store in CAD tests.
+        with tempfile.TemporaryDirectory(prefix=".check-", dir=path, ignore_cleanup_errors=True) as short:
+            result = subprocess.run([*args, "--basetemp=" + str(Path(short) / "tmp")], cwd=path, env=env)
+    else:
+        result = subprocess.run(args, cwd=path, env=env)
     if result.returncode:
         raise SystemExit(result.returncode)
 
@@ -121,7 +141,9 @@ def main() -> None:
         if not (mvn and npm and compiler.is_file()):
             raise SystemExit("Missing Maven, npm or local TypeScript compiler.")
         # 只执行 test。演示进程运行时，package 可能覆盖正在使用的 Spring Boot 文件。
+        check(ROOT / "java-platform", mvn, "-o", "-f", "app/pom.xml", "test", "-B", "-ntp")
         check(ROOT / "java-platform", mvn, "-o", "-pl", "workflow", "-Dtest=" + JAVA_CASES, "test", "-B", "-ntp")
+        check(ROOT / "java-platform", mvn, "-o", "-pl", "notify", "-Dtest=SessionWebSocketAccessTest,NotificationApiTest,NotifyIntegrationTest", "test", "-B", "-ntp")
         check(frontend, str(compiler), "--noEmit", "--pretty", "false")
         check(frontend, npm, "test", "--", "--maxWorkers=2", "--minWorkers=1")
     print("Agent regression checks passed.")

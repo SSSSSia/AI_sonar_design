@@ -157,6 +157,9 @@ def available_inputs(params: dict[str, Any]) -> dict[str, float]:
         try:
             if spec:
                 param = v if isinstance(v, dict) else {"value": v}
+                # 结构化设计参数必须显式写单位。仅旧标量 API 保留登记单位约定。
+                if isinstance(v, dict) and spec.symbol_unit(key) and not units.parameter_quantity(param).unit:
+                    continue
                 value = units.parameter_value(param, spec.symbol_unit(key))
             else:
                 value = _first_number(v)

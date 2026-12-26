@@ -73,12 +73,6 @@ def main():
     if directory.parent != (ROOT / "output").resolve() or not directory.name.startswith("agent-paired"):
         parser.error("评测目录名必须以 agent-paired 开头且在 output 直属目录下")
     live.OUT = directory
-    # T19.7 is a local acceptance driver. The archived literal avoids a dependency on its source code.
-    if not (ROOT / "_t197_final_flow.py").is_file() and report.ARCHIVE.is_file():
-        literal = live.literal
-        frozen = report.read(report.ARCHIVE)["briefs"]["towfish"]
-        live.literal = lambda path, field: (frozen if (path, field) == ("_t197_final_flow.py", "REQUIREMENT")
-                                            else literal(path, field))
     if args.action == "scheme":
         isolate_child_processes()
         from agent_eval import plan_replay

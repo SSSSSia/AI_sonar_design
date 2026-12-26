@@ -6,7 +6,7 @@ import { errText, post } from '../../api/client'
 import type { DesignSession } from '../../api/types'
 import { IR_TYPE_CN } from '../../lib/stageLabel'
 
-const next = { A1: '生成参数方案', A2: '等待方案审阅', A3: '校验三维模型', A4: '等待模型审阅' }
+const next = { A1: '生成参数方案', A2: '等待方案审阅', A3: '校验三维模型', A4: '等待模型审阅', A5: '确认知识候选已保存并完成会话' }
 
 type Target = {
   id: string
@@ -21,7 +21,7 @@ export function recoveryCandidate(
   snapshots: (IrEnvelope | undefined)[],
 ): Target | null {
   const { id, currentStage: stage, pipelineStatus: status } = session
-  if (stage !== 'A1' && stage !== 'A2' && stage !== 'A3' && stage !== 'A4') return null
+  if (stage !== 'A1' && stage !== 'A2' && stage !== 'A3' && stage !== 'A4' && stage !== 'A5') return null
   if (status !== 'running' && status !== 'paused') return null
   const active = snapshots.filter((s): s is IrEnvelope => !!s && !s.invalidated)
   const n = Number(stage[1])
@@ -29,7 +29,7 @@ export function recoveryCandidate(
   if (!output || output.created_by !== stage || !Number.isInteger(output.version) || output.version < 1) return null
   if (active.some(s => Number(s.ir_type[2]) > n)) return null
   if (!active.some(s => s.ir_type === 'IR' + (n - 1))) return null
-  if (status === 'paused' && (stage === 'A1' ||
+  if (status === 'paused' && (stage === 'A1' || stage === 'A5' ||
     (stage === 'A3' && !active.some(s => s.ir_type === 'IR2' && s.created_by === 'e1_forward')))) return null
   return { id, status, stage, type: output.ir_type, version: output.version }
 }

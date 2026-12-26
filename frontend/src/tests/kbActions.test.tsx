@@ -12,6 +12,8 @@ vi.mock('../stores/authStore', () => ({
 vi.mock('../api/kb', () => ({
   listBases: async () => ({ bases: [] }),
   listDocuments: vi.fn(),
+  listCleanupJobs: vi.fn(),
+  retryCleanup: vi.fn(),
   uploadDocument: vi.fn(),
   chunkDocument: vi.fn(),
   startExtract: vi.fn(),
@@ -45,6 +47,7 @@ beforeEach(() => {
   // 不依赖布局尺寸，避免 jsdom 为表格每个元素解析整份组件库样式。
   vi.spyOn(window, 'getComputedStyle').mockImplementation(el => (el as HTMLElement).style)
   vi.mocked(kb.listDocuments).mockResolvedValue({documents:files})
+  vi.mocked(kb.listCleanupJobs).mockResolvedValue({pending:[]})
   vi.mocked(kb.startExtract).mockResolvedValue({doc_id:'A',task_id:'x'})
   vi.mocked(kb.startBuild).mockResolvedValue({state:'PENDING',task_id:'b'})
 })
@@ -57,6 +60,19 @@ afterEach(() => {
 })
 
 describe('知识库操作确认', { timeout: 30000 }, () => {
+  it('已删除的文档保留清理入口，确认重试后更新待清理清单', async () => {
+    vi.mocked(kb.listCleanupJobs).mockResolvedValueOnce({pending:[
+      {doc_id:'old',filename:'old.pdf',remaining:['graph'],touched_at:'2026-01-01',attempts:1},
+    ]})
+    vi.mocked(kb.retryCleanup).mockResolvedValue({doc_id:'old',cleanup:{graph:1},remaining:[]})
+    await setup()
+    expect(await screen.findByText(/old.pdf · 图谱引用/)).toBeTruthy()
+    fireEvent.click(button(/重试清理/))
+    expect(kb.retryCleanup).not.toHaveBeenCalled()
+    fireEvent.click(await screen.findByText('确认重试'))
+    await waitFor(() => expect(kb.retryCleanup).toHaveBeenCalledWith('old'))
+    await waitFor(() => expect(screen.queryByText(/old.pdf · 图谱引用/)).toBeNull())
+  })
   it('首次抽取可取消，重抽提示覆盖，明确提交后仅调用一次',async () => {
     await setup()
     fireEvent.click(button(/^抽\s*取$/))

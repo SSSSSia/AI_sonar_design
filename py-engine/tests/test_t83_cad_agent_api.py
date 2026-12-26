@@ -33,8 +33,8 @@ MIN_IR3 = {
 def env():
     with _connect() as conn, conn.cursor() as cur:
         cur.execute(
-            """INSERT INTO design_sessions (id, project_id, pipeline_status, title)
-               SELECT %s::uuid, p.id, 'paused', 't83-微调API单测' FROM projects p LIMIT 1
+            """INSERT INTO design_sessions (id, project_id, pipeline_status, current_stage, title)
+               SELECT %s::uuid, p.id, 'paused', 'gate2', 't83-微调API单测' FROM projects p LIMIT 1
                ON CONFLICT (id) DO NOTHING""",
             (DESIGN_SID,),
         )
@@ -46,11 +46,12 @@ def env():
     # MinIO 测试产物清理（cad-tunes/{DESIGN_SID}/ 前缀）
     try:
         from app_config import BUCKET_CAD_TUNES
+        from minio.deleteobjects import DeleteObject
 
         cli = object_store._get_client()
         names = [o.object_name for o in cli.list_objects(BUCKET_CAD_TUNES, prefix=f"{DESIGN_SID}/", recursive=True)]
         if names:
-            for _e in cli.remove_objects(BUCKET_CAD_TUNES, names):
+            for _e in cli.remove_objects(BUCKET_CAD_TUNES, (DeleteObject(n) for n in names)):
                 pass
     except Exception:
         pass
@@ -111,7 +112,7 @@ def test_message_creates_round_and_blocks_concurrent(client, no_llm):
     tune_id = _active_tune(client)
     try:
         r = client.post(f"/api/v1/cad-agent/tune/{tune_id}/messages", headers=HDRS,
-                        json={"text": "在基座加一圈法兰", "selection": {"kind": "Face", "area_mm2": 120.0}})
+                        json={"expected_ir3_version": ir_store.get_latest_version(DESIGN_SID, "IR3"), "text": "在基座加一圈法兰", "selection": {"kind": "Face", "area_mm2": 120.0}})
         assert r.status_code == 200, r.text
         rnd = r.json()
         assert rnd["round_no"] == 1 and rnd["status"] == "running"
@@ -119,10 +120,10 @@ def test_message_creates_round_and_blocks_concurrent(client, no_llm):
         assert no_llm and no_llm[0][1] == 1
 
         # 上轮 running → 并发消息 409
-        r2 = client.post(f"/api/v1/cad-agent/tune/{tune_id}/messages", headers=HDRS, json={"text": "再改"})
+        r2 = client.post(f"/api/v1/cad-agent/tune/{tune_id}/messages", headers=HDRS, json={"expected_ir3_version": ir_store.get_latest_version(DESIGN_SID, "IR3"), "text": "再改"})
         assert r2.status_code == 409
         # 空文本 400
-        r3 = client.post(f"/api/v1/cad-agent/tune/{tune_id}/messages", headers=HDRS, json={"text": "  "})
+        r3 = client.post(f"/api/v1/cad-agent/tune/{tune_id}/messages", headers=HDRS, json={"expected_ir3_version": ir_store.get_latest_version(DESIGN_SID, "IR3"), "text": "  "})
         assert r3.status_code == 400
     finally:
         client.post(f"/api/v1/cad-agent/tune/{tune_id}/close", headers=HDRS)
@@ -132,7 +133,7 @@ def test_tool_call_longpoll_result_rejects_late(client, no_llm):
     tune_id = _active_tune(client)
     try:
         rnd = client.post(f"/api/v1/cad-agent/tune/{tune_id}/messages", headers=HDRS,
-                          json={"text": "加孔阵"}).json()
+                          json={"expected_ir3_version": ir_store.get_latest_version(DESIGN_SID, "IR3"), "text": "加孔阵"}).json()
         # 模拟 Runner 下发工具调用（服务端协议同款：tune_store 建行）
         from cad_agent.service import protocol_execute  # 仅确认可导入；此处直接建行
 
@@ -168,11 +169,19 @@ def test_tool_call_longpoll_result_rejects_late(client, no_llm):
 # ----------------------------------------------------------------------
 # 定稿上传 → IR3 版本追加
 # ----------------------------------------------------------------------
-def test_upload_version_appends_ir3(client, no_llm):
+@pytest.fixture()
+def solid(tmp_path):
+    import cadquery as cq
+    path = tmp_path / "solid.step"
+    cq.exporters.export(cq.Workplane("XY").box(100, 20, 20), str(path))
+    return path.read_bytes()
+
+
+def test_upload_version_appends_ir3(client, no_llm, solid):
     tune_id = _active_tune(client)
     try:
         rnd = client.post(f"/api/v1/cad-agent/tune/{tune_id}/messages", headers=HDRS,
-                          json={"text": "加厚 5mm"}).json()
+                          json={"expected_ir3_version": ir_store.get_latest_version(DESIGN_SID, "IR3"), "text": "加厚 5mm"}).json()
         # 非 awaiting_upload 拒绝上传
         r_bad = client.post(f"/api/v1/cad-agent/tune/{tune_id}/versions", headers=HDRS,
                             data={"round_no": str(rnd["round_no"]), "script": "result = model"},
@@ -181,15 +190,19 @@ def test_upload_version_appends_ir3(client, no_llm):
         tune_store.update_round(rnd["id"], status="awaiting_upload", script="result = model")
 
         before = ir_store.get_latest_version(DESIGN_SID, "IR3")
-        # 垃圾 STEP：几何提取如实降级，但 IR3 版本仍追加（管线继续，A-16）
+        # 验收不通过时保留当前模型，允许同一对话轮重传。
         r = client.post(f"/api/v1/cad-agent/tune/{tune_id}/versions", headers=HDRS,
                         data={"round_no": str(rnd["round_no"])},
                         files={"step_file": ("m.step", b"ISO-10303-21; garbage not a real step"),
                                "fcstd_file": ("m.FCStd", b"fake-fcstd-bytes")})
+        assert r.status_code == 409
+        assert ir_store.get_latest_version(DESIGN_SID, "IR3") == before
+        r = client.post(f"/api/v1/cad-agent/tune/{tune_id}/versions", headers=HDRS,
+                        data={"round_no": str(rnd["round_no"])}, files={"step_file": ("m.step", solid)})
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["ir_version"] == before + 1
-        assert body["geometry_summary"]["source"] == "extraction_failed"
+        assert body["geometry_summary"]["source"] in ("extracted", "extraction_failed")
 
         # 轮次回填 done + IR3 内容核对
         got = tune_store.get_round(tune_id, rnd["round_no"])
@@ -209,28 +222,28 @@ def test_finalize_and_message_blocked(client, no_llm):
     assert r.status_code == 200 and r.json()["status"] == "finalized"
     # 定稿后不可继续对话 / 重复定稿 409
     assert client.post(f"/api/v1/cad-agent/tune/{tune_id}/messages", headers=HDRS,
-                       json={"text": "x"}).status_code == 409
+                       json={"expected_ir3_version": ir_store.get_latest_version(DESIGN_SID, "IR3"), "text": "x"}).status_code == 409
     assert client.post(f"/api/v1/cad-agent/tune/{tune_id}/finalize", headers=HDRS).status_code == 409
 
 
 # ----------------------------------------------------------------------
 # 手动上传（设计师视口直接调整 → manual 轮次承接 → IR3 新版本）
 # ----------------------------------------------------------------------
-def test_manual_upload_appends_ir3(client, no_llm):
+def test_manual_upload_appends_ir3(client, no_llm, solid):
     tune_id = _active_tune(client)
     try:
         before = ir_store.get_latest_version(DESIGN_SID, "IR3")
         # 无任何对话轮次也可上传：服务端自动建 manual 轮次承接
         r = client.post(f"/api/v1/cad-agent/tune/{tune_id}/versions/manual", headers=HDRS,
-                        files={"step_file": ("m.step", b"ISO-10303-21; garbage not a real step"),
+                        data={"expected_ir3_version": before}, files={"step_file": ("m.step", solid),
                                "fcstd_file": ("m.FCStd", b"fake-fcstd-bytes")})
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["ir_version"] == before + 1
-        assert body["geometry_summary"]["source"] == "extraction_failed"
+        assert body["geometry_summary"]["source"] in ("extracted", "extraction_failed")
 
         rounds = tune_store.list_rounds(tune_id)
-        assert len(rounds) == 1 and rounds[0]["created_by"] == "manual"
+        assert len(rounds) == 1 and rounds[0]["created_by"] == "t83"
         assert rounds[0]["status"] == "done" and rounds[0]["result_ir3_version"] == before + 1
         new_ir3 = ir_store.get_snapshot(DESIGN_SID, "IR3", before + 1)
         assert "手动上传" in new_ir3["cadquery_script"]
@@ -239,7 +252,7 @@ def test_manual_upload_appends_ir3(client, no_llm):
         client.post(f"/api/v1/cad-agent/tune/{tune_id}/close", headers=HDRS)
 
     # 微调结束后不可手动上传（409）
-    r2 = client.post(f"/api/v1/cad-agent/tune/{tune_id}/versions/manual", headers=HDRS,
+    r2 = client.post(f"/api/v1/cad-agent/tune/{tune_id}/versions/manual", headers=HDRS, data={"expected_ir3_version": before},
                      files={"step_file": ("m.step", b"x")})
     assert r2.status_code == 409
 

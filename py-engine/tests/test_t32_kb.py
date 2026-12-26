@@ -202,6 +202,9 @@ def test_vector_store_real_container_probe():
 @pytest.fixture()
 def kb_doc_env(monkeypatch):
     """构造一个 chunked 文档 + 抽取行的假存储环境。"""
+    from contextlib import nullcontext
+
+    monkeypatch.setattr("storage.kb_cleanup.exclusive", lambda _: nullcontext())
     docs = {"d1": {"doc_id": "d1", "status": "chunked"}}
     chunks = {"d1": [{"chunk_index": 1, "location": "第1页", "text": "外径≤27mm", "embedded": False}]}
     extractions = {"d1": [

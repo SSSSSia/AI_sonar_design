@@ -34,7 +34,9 @@ from app_config import (
 )
 from cad_agent.loop import TuneRoundRunner
 from cad_agent.prompts import build_round_context
-from storage import ir_store, session_meta, tune_store
+from storage import cad_revision, ir_store, session_meta, tune_store
+from agents.a3_cad.step_feedback import inspect_step
+from uuid import uuid4
 
 logger = logging.getLogger("sonarcad.cad_agent.service")
 
@@ -217,17 +219,6 @@ def _run_round(tune: dict[str, Any], round_row: dict[str, Any]) -> None:
 MANUAL_UPLOAD_SCRIPT = "# 手动上传（设计师在 FreeCAD 视口直接调整，无对话编辑脚本）"
 
 
-def begin_manual_round(tune: dict[str, Any]) -> int:
-    """手动上传通道：新建一个 manual 轮次承接，复用轮次留痕与版本链（A-02 溯源不断）。
-
-    单用户桌面插件场景，latest_round_no+1 的并发窗口可忽略。
-    """
-    round_no = tune_store.latest_round_no(str(tune["id"])) + 1
-    rnd = tune_store.create_round(
-        str(tune["id"]), round_no, tune.get("baseline_ir_version"),
-        "（手动上传：设计师在 FreeCAD 视口直接调整，无对话脚本）", None, created_by="manual")
-    tune_store.update_round(rnd["id"], status="awaiting_upload", script=MANUAL_UPLOAD_SCRIPT)
-    return round_no
 
 
 def _inspect_step_file(step_path: str) -> dict[str, Any] | None:
@@ -258,9 +249,9 @@ def _inspect_step_file(step_path: str) -> dict[str, Any] | None:
 def finalize_version(tune: dict[str, Any], round_no: int,
                      step_bytes: bytes, fcstd_bytes: bytes | None,
                      script_override: str | None) -> dict[str, Any]:
-    """上传轮次产物：MinIO 落盘 → STEP 实测 → IR3 追加新版本 → 回填轮次 → WS 推送。
+    """上传轮次产物：STEP 实测 → MinIO 落盘 → IR3 追加新版本 → 回填轮次 → WS 推送。
 
-    几何提取失败不阻断（features=[] + summary 如实 extraction_failed，管线继续——A3 同款）。
+    与 A3 共用实体验收。验收失败不发布，分段提取不可用时保留实测摘要。
     微调版本的 features 不做参数联动（人工编辑有意偏离设计参数，偏差交 gate2 人工裁决）。
     """
     from ir_contract import validate_ir
@@ -278,16 +269,6 @@ def finalize_version(tune: dict[str, Any], round_no: int,
     if not script:
         raise ValueError("轮次无编辑脚本可上传")
 
-    step_key = f"{session_id}/{tune_id}/r{round_no}.step"
-    fcstd_key = f"{session_id}/{tune_id}/r{round_no}.fcstd"
-    script_key = f"{session_id}/{tune_id}/r{round_no}.py"
-    step_ref = object_store.upload_bytes(step_bytes, BUCKET_CAD_TUNES, step_key,
-                                         content_type="application/step")
-    if fcstd_bytes:
-        object_store.upload_bytes(fcstd_bytes, BUCKET_CAD_TUNES, fcstd_key,
-                                  content_type="application/x-fcstd")
-    object_store.upload_bytes(script.encode("utf-8"), BUCKET_CAD_TUNES, script_key,
-                              content_type="text/x-python")
 
     # 几何实测（临时文件喂 CLI）
     inspect: dict[str, Any] | None
@@ -295,6 +276,10 @@ def finalize_version(tune: dict[str, Any], round_no: int,
         tmp.write(step_bytes)
         tmp_path = tmp.name
     try:
+        # 人工微调允许改变尺寸，仅应用 A3 的基础实体检查。偏差单独形成提案。
+        measured = inspect_step(tmp_path, parameters=[])
+        if not measured["ok"]:
+            raise ValueError(measured["error"])
         inspect = _inspect_step_file(tmp_path)
     finally:
         try:
@@ -304,12 +289,10 @@ def finalize_version(tune: dict[str, Any], round_no: int,
 
     features: list[dict[str, Any]] = []
     summary: dict[str, Any]
-    if inspect is None:
-        summary = {"source": "extraction_failed", "detail": "跳过：几何提取已禁用（CAD_INSPECT_TIMEOUT_S=0）"}
-    elif not inspect.get("ok"):
-        detail = str(inspect.get("error") or "unknown error")[:500]
-        logger.warning("微调版本几何提取失败（降级继续）: %s", detail)
-        summary = {"source": "extraction_failed", "detail": f"人工微调 r{round_no} · {detail}"}
+    if not inspect or not inspect.get("ok"):
+        summary = {"source": "extraction_failed",
+                   "detail": f"人工微调 r{round_no} · 实体验收通过，分段不可用，请人工复核。"
+                             f"实体数 {measured['solid_count']}，包围盒 {measured['bbox_mm']} mm。"}
     else:
         parts = inspect.get("parts", [])
         for part in parts:
@@ -335,22 +318,39 @@ def finalize_version(tune: dict[str, Any], round_no: int,
         }
 
     # 脚本溯源链：基线脚本 + 追加微调段（如实保留完整来龙去脉，A-02）
-    base_ir3 = ir_store.get_latest_snapshot(session_id, "IR3") or {}
+    base_ir3 = ir_store.get_snapshot(session_id, "IR3", rnd["baseline_ir_version"])
+    if not base_ir3:
+        raise ValueError("微调基线不存在，请重新拉取模型。")
     base_script = base_ir3.get("cadquery_script", "")
     combined = base_script + f"\n\n# ---- CAD 微调 r{round_no}（FreeCAD 人工对话编辑，增量脚本；基线为 STEP 导入，非参数化链）----\n" + script
 
-    ir3 = validate_ir("IR3", {
-        "cadquery_script": combined,
-        "step_file": step_ref,
-        "features": features,
-        "geometry_summary": summary,
-    })
-    version = ir_store.save_snapshot(session_id, "IR3", ir3, created_by="cad_tune")
-    # T14.5（审查问题 4b）：模型已变更 → 旧校验报告（IR4）/知识候选（IR5）立即失效，
-    # 不以现行身份展示（get_latest_snapshot 对算力侧读过滤已失效版本）——复审链路照旧，
-    # 由 gate2 人工复审 / 提案确认回写触发重验。
-    invalidated = ir_store.mark_invalidated(session_id, ["IR4", "IR5"])
-    tune_store.update_round(rnd["id"], status="done", result_ir3_version=version)
+    # 每个上传尝试使用独立路径，未抢到版本的请求不能覆盖已发布的二进制。
+    prefix = f"{session_id}/{tune_id}/r{round_no}/{uuid4().hex}"
+    uploaded = []
+    try:
+        def upload(data, suffix, mime):
+            key = f"{prefix}/model.{suffix}"
+            ref = object_store.upload_bytes(data, BUCKET_CAD_TUNES, key, content_type=mime)
+            uploaded.append(key)
+            return ref
+
+        step_ref = upload(step_bytes, "step", "application/step")
+        if fcstd_bytes:
+            upload(fcstd_bytes, "fcstd", "application/x-fcstd")
+        upload(script.encode("utf-8"), "py", "text/x-python")
+        ir3 = validate_ir("IR3", {
+            "cadquery_script": combined, "step_file": step_ref, "features": features,
+            "geometry_summary": summary,
+        })
+        version, invalidated = cad_revision.publish(tune, rnd, ir3)
+    except cad_revision.Conflict:
+        # 仅在明确事务已拒绝时回收。连接中断等不确定情形绝不能删除可能已提交的对象。
+        for key in uploaded:
+            try:
+                object_store.remove_object(BUCKET_CAD_TUNES, key)
+            except Exception:
+                logger.warning("未发布的微调产物回收失败: %s", key, exc_info=True)
+        raise
     _notify_ir_updated(session_id, "IR3", version)
     _notify_tune(session_id, tune_id, "version_ready", round_no, version)
     logger.info("微调版本已定稿 session=%s tune=%s r%s → IR3 v%s（失效=%s）",

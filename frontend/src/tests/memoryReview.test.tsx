@@ -28,6 +28,14 @@ it('旧快照即使曾建议沿用，缺少工况核对也不能预填', () => {
   expect(screen.queryByRole('button')).toBeNull()
 })
 
+it('历史声速即使曾记录为同工况可复用也只允许对照', () => {
+  render(<MemoryReview items={[{ ...item, key: 'speed', name: '声速', unit: 'm/s', value: '1500',
+    current: undefined, conditions, scope_check: matched, status: 'suggest' }]} onResolve={vi.fn()}/>)
+  expect(screen.getByText(/尚未同时核对介质、温度与盐度/)).toBeTruthy()
+  expect(screen.getByText(/历史 1500 m\/s/)).toBeTruthy()
+  expect(screen.queryByRole('button')).toBeNull()
+})
+
 it.each(['pending', 'suggest'] as const)('工况变化或缺失时明示差异，拦截 %s 预填', status => {
   const entry = { ...item, status, conditions }
   const {rerender} = render(<MemoryReview items={[{ ...entry, scope_check: {

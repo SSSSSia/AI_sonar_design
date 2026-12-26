@@ -7,7 +7,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 /** 统一错误响应（宪法 §5.3）。 */
-@RestControllerAdvice
+@RestControllerAdvice(basePackages = "com.sonarcad.biz.web")
 public class GlobalExceptionHandler {
 
     /** RBAC 拒绝：必须落 403 而非被兜底成 500。 */

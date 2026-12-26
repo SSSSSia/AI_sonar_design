@@ -139,11 +139,20 @@ def test_towed_array_full_chain(stack):
         r = httpx.get(f"{GATEWAY}/api/v1/workflow/sessions/{sid}", headers=headers, timeout=10)
         return r.json()["data"]
 
+    def _version(ir_type: str) -> int:
+        r = httpx.get(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/irs/{ir_type}", headers=headers, timeout=10)
+        assert r.status_code == 200, r.text
+        snapshot = r.json()["data"]
+        assert not snapshot["invalidated"], f"{ir_type} 已失效"
+        return snapshot["version"]
+
     def _approve(gate: str) -> None:
+        payload = {"decision": "approved", "annotations": ["T1.7 e2e 自动过闸"],
+                   "expectedSnapshotVersion": _version({"gate1": "IR2", "gate2": "IR3"}[gate])}
+        if gate == "gate2":
+            payload["expectedIr4Version"] = _version("IR4")
         r = httpx.post(f"{GATEWAY}/api/v1/workflow/sessions/{sid}/reviews/{gate}",
-                       headers=headers, json={"decision": "approved",
-                                              "annotations": ["T1.7 e2e 自动过闸"]},
-                       timeout=15)
+                       headers=headers, json=payload, timeout=15)
         assert r.status_code == 200, r.text
 
     final = None

@@ -49,7 +49,7 @@ class NotificationApiTest {
 
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry registry) {
-        registry.add("jwt.secret", () -> "test-secret-notify");
+        registry.add("jwt.secret", () -> "test-secret-notify-for-http-api-0123456789abcdef");
     }
 
     private HttpHeaders trustHeaders() {

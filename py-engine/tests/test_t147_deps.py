@@ -6,6 +6,8 @@
 """
 
 import sys
+
+import pytest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,6 +18,12 @@ from solver.deps import downstream_order, snapshot_inputs
 from solver.formulas import REGISTRY
 
 KB_REF = "towed_array_cad_knowledge.txt#声学约束公式"
+
+
+@pytest.fixture(autouse=True)
+def offline_standards(monkeypatch):
+    from solver import standards
+    monkeypatch.setattr(standards, "load_enabled_standards", lambda *a, **kw: [])
 
 
 def _ir2():
@@ -60,6 +68,24 @@ def test_case17_forward_update_cascades_di():
     assert "依赖重算" in di["derivation"] and "n=32" in di["derivation"]
     # 无关参数不动
     assert next(p for p in new_ir2["parameters"] if p["id"] == "P-003")["value"] == 100
+
+
+@pytest.mark.parametrize("fault", ["missing", "invalid", "infinite"])
+def test_registered_dependency_failure_blocks_the_edit(monkeypatch, fault):
+    from solver import deps, recompute
+
+    def fail(*args):
+        raise ArithmeticError
+
+    if fault == "missing":
+        monkeypatch.setattr(deps, "snapshot_inputs", lambda *args: None)
+    elif fault == "invalid":
+        monkeypatch.setattr(recompute, "recompute", fail)
+    else:
+        from types import SimpleNamespace
+        monkeypatch.setattr(recompute, "recompute", lambda *args: SimpleNamespace(value=float("inf")))
+    with pytest.raises(ValueError, match="下游参数 P-002"):
+        cascade_dependents(_ir2(), ["P-001"], "测试")
 
 
 def test_snapshot_inputs_unit_aware():

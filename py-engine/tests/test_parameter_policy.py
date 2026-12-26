@@ -145,7 +145,8 @@ def test_gate2_api_cannot_promote_candidate(monkeypatch):
     )
     with pytest.raises(HTTPException) as blocked:
         cad_agent.update_parameter(
-            "session", "P-001", cad_agent.ParamUpdateBody(value=12), user="admin"
+            "session", "P-001", cad_agent.ParamUpdateBody(value=12, expected_ir2_version=1,
+                                                           expected_ir3_version=1), user="admin"
         )
     assert blocked.value.status_code == 409
 
@@ -218,3 +219,25 @@ def test_cad_will_not_promote_conditional_or_quoted_layout(unsafe):
     doc = cad_input(old)["design_document"]
     assert "左右舷阵面平行安装" in doc
     assert "圆柱形" not in doc and "8 mm" not in doc and "197 mm" not in doc
+
+
+@pytest.mark.parametrize("length_ref", ["E1/manual", "IR1.objectives"])
+def test_cad_only_recovers_confirmed_numeric_layout(length_ref):
+    layout = "阵列采用 2 排交错布置。"
+    length = item("长度", 600, "mm", "estimated", length_ref)
+    count = item("阵列排数", 2, "排", "estimated", "IR1.objectives", "P-002")
+    for row, keep in [(count, True), (dict(count, value=3), False),
+                      (dict(count, name="水听器排数"), False),
+                      (dict(count, name="列数"), False), (dict(count, source_type="case"), False)]:
+        doc = cad_input(dict(parameters=[length, row], design_document=layout + "\n文献采用 2 排，旧长度 120 mm。"))
+        assert (layout in doc["design_document"]) == keep
+        assert "120 mm" not in doc["design_document"]
+
+
+def test_cad_checks_both_axes_of_numeric_layout():
+    layout = "矩形基座板上按 4 行×6 列网格布置圆柱阵元，间距均匀。"
+    rows = [item(axis, value, "-", "estimated", "IR1.objectives", pid)
+            for axis, value, pid in (("行数", 4, "R"), ("列数", 6, "C"))]
+    for r, c, keep in [(4, 6, True), (6, 4, False), (4, 5, False)]:
+        data = [dict(p, value=n) for p, n in zip(rows, (r, c))]
+        assert (layout in cad_input(dict(parameters=data, design_document=layout))["design_document"]) == keep

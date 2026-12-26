@@ -133,3 +133,42 @@ def test_generated_code_has_no_application_credentials(pinned, monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", FAKE_KEY)
     assert "SILICONFLOW_API_KEY" not in _execution_env()
     assert FAKE_KEY not in _execution_env().values()
+
+
+def test_8b_document_reservation_matches_short_report(pinned, monkeypatch):
+    from agents.a2_scheme import agent
+    monkeypatch.setattr(agent, "window", lambda: 32768)
+    assert agent._limits() == (2048, 2048)
+    monkeypatch.delenv("SONAR_MODEL_ROUTE")
+    assert agent._limits() == (2048, 8192)
+
+
+def test_8b_waits_for_the_next_window_when_no_retry_hint(pinned, monkeypatch):
+    import httpx
+    monkeypatch.setattr(adapter, "LLM_MAX_RETRIES", 2)
+    monkeypatch.setattr(adapter, "LLM_BACKOFF_MAX_S", 75)
+    monkeypatch.setattr(adapter, "SILICONFLOW_COOLDOWN_S", 65)
+    delay = Mock()
+    monkeypatch.setattr(adapter.time, "sleep", delay)
+    request = httpx.Request("POST", "https://example.invalid")
+    exc = httpx.HTTPStatusError("limited", request=request, response=httpx.Response(429))
+    monkeypatch.setattr(adapter.httpx, "stream", Mock(side_effect=[exc, _resp()]))
+    assert adapter.llm_adapter.chat(MSG) == "完成"
+    delay.assert_called_once_with(65)
+
+
+def test_solo_worker_separates_successful_streams_without_sleep_on_first_or_idle(pinned, monkeypatch):
+    monkeypatch.setattr(adapter, "_last_cloud_completion", None)
+    monkeypatch.setattr(adapter, "WORKER_INTERVAL_S", 75)
+    clock = Mock(return_value=100.)
+    delay = Mock()
+    monkeypatch.setattr(adapter.time, "monotonic", clock)
+    monkeypatch.setattr(adapter.time, "sleep", delay)
+    monkeypatch.setattr(adapter.httpx, "stream", Mock(side_effect=[_resp(), _resp(), _resp()]))
+    assert adapter.llm_adapter.chat(MSG) == "完成"
+    delay.assert_not_called()
+    clock.return_value = 120.
+    assert adapter.llm_adapter.chat(MSG) == "完成"
+    clock.return_value = 300.
+    assert adapter.llm_adapter.chat(MSG) == "完成"
+    delay.assert_called_once_with(55)

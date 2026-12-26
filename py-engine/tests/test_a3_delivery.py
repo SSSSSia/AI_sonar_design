@@ -183,7 +183,7 @@ def test_compensates_only_this_pair_before_retry(case, fault, puts):
     assert len(case.files.writes) == puts
     assert step.read_bytes() == b"approved"
     assert not case.files.remaining() and not case.outputs()
-    case.event.assert_called_once_with("s", "FAIL")
+    case.event.assert_called_once_with("s", "FAIL", stage="A3", input_id="input")
     tasks._notify_ir_updated.assert_not_called()
 
     # 模拟 workflow 的显式 RETRY 已将会话置回 running@A3。
@@ -207,6 +207,15 @@ def test_confirmed_result_is_published_once_even_if_ack_is_lost_and_message_repe
     assert script.read_text(encoding="utf-8") == ref["cadquery_script"]
     case.sandbox.assert_called_once()
     case.event.assert_called_once_with("s", "STAGE_DONE", stage="A3", version=1)
+
+
+def test_expired_dispatch_cannot_start_a3_or_advance_e1(case):
+    case.db.execute("UPDATE design_sessions SET pipeline_status='paused', current_stage='gate2'")
+    case.db.execute("UPDATE ir_snapshots SET created_by='e1_forward'")
+    assert tasks.a3_task.run("s", input_id="expired")["skipped"]
+    assert case.stage() == "gate2"
+    case.sandbox.assert_not_called()
+    case.event.assert_not_called()
 
 
 @pytest.mark.parametrize("fault", ["stage_changed", "source_changed", "review_changed"])
@@ -237,7 +246,7 @@ def test_cleanup_failure_preserves_original_error_and_attempts_second_key(case, 
     assert len(case.files.removed) == 2
     assert [f.name for f in case.files.remaining()] == ["generated_script.py"]
     assert "generated_script.py" in caplog.text and "补偿未确认" in caplog.text
-    case.event.assert_called_once_with("s", "FAIL")
+    case.event.assert_called_once_with("s", "FAIL", stage="A3", input_id="input")
 
 
 @pytest.mark.parametrize("fault", ["busy", "next_stage", "stale_input", "rework_only", "paused"])

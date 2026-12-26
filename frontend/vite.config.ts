@@ -1,7 +1,7 @@
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
 
-// 开发期代理：/api → Java 网关（8080）；/ws → notify 推送服务（8084，路径前缀保持 /ws 与生产 nginx 一致）。
+// API 和 WebSocket 共用 8080 的单 Java 应用，开发与容器部署保持相同路径。
 // UI 改动须先 mockup 确认（宪法 §7.3）；蓝色仅用于交互/可操作语义元素。
 export default defineConfig({
   plugins: [react()],
@@ -30,11 +30,11 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       '/api': {
-        target: 'http://localhost:8080',
+        target: 'http://127.0.0.1:8080',
         changeOrigin: true,
       },
       '/ws': {
-        target: 'http://localhost:8084',
+        target: 'http://127.0.0.1:8080',
         ws: true,
       },
     },

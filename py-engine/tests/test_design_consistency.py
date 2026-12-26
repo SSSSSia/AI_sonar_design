@@ -76,10 +76,13 @@ def test_revalidation_guards_and_one_dispatch(monkeypatch):
     state = {"pipeline_status": "paused", "current_stage": "gate2"}
     calls = []
     monkeypatch.setattr(cad_agent.ir_store, "get_session", lambda sid: state)
-    monkeypatch.setattr(cad_agent.ir_store, "claim_revalidation", lambda sid: not calls)
     monkeypatch.setattr(cad_agent.ir_store, "get_latest_snapshot", lambda sid, t: None)
     monkeypatch.setattr(cad_agent.tune_store, "get_active_tune_session", lambda sid: {"id": "t"})
-    monkeypatch.setattr(cad_agent, "_redispatch_a4", calls.append)
+    def enqueue(sid):
+        if calls:
+            raise cad_agent.cad_revision.Conflict("已派发")
+        calls.append(sid)
+    monkeypatch.setattr(cad_agent.cad_revision, "revalidate", enqueue)
     with pytest.raises(HTTPException) as error:
         cad_agent.revalidate("s", user="u")
     assert error.value.status_code == 409 and calls == []

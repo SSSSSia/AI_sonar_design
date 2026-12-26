@@ -11,6 +11,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
  * 3. 维护 IR 版本（A-12 不可变快照）。
  * 不做业务决策、不写业务逻辑。
  */
+@org.springframework.scheduling.annotation.EnableScheduling
 @SpringBootApplication
 @MapperScan({"com.sonarcad.workflow.session", "com.sonarcad.workflow.audit"})
 public class WorkflowApplication {

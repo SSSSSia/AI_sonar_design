@@ -153,7 +153,11 @@ def _document_messages(known: dict, bundle: ContextPack, review: str, notes: lis
 
 def _limits() -> tuple[int, int]:
     limit = window()
-    return max(1, min(2048, limit // 4)), max(1, min(8192, limit // 3))
+    from llm import route
+    # The 8B prompt requests at most 900 Chinese characters, not a long-form
+    # report. Reserve enough for the table without requesting 8K output tokens.
+    doc_limit = 2048 if route.pinned() else 8192
+    return max(1, min(2048, limit // 4)), max(1, min(doc_limit, limit // 3))
 
 
 @agent_trace.traced("a2.pack")
@@ -216,7 +220,11 @@ class A2Agent:
     @agent_trace.traced("a2.scheme")
     def run(self, ir1: dict[str, Any], *, revision: str = "") -> dict[str, Any]:
         review_context = _review_context(revision, ir1.get("missing_items", [])) + _subject(ir1)
-        selected, reviews = evidence.objectives(ir1.get("objectives", []))
+        from solver.requirements import checked_objectives
+        checked, pending_inputs = checked_objectives(ir1.get("objectives", []))
+        if pending_inputs:
+            review_context += "\n" + "\n".join(pending_inputs)
+        selected, reviews = evidence.objectives(checked)
         known = {o["dimension"]: o["value"] for o in selected.values() if o.get("explicit", True) is True}
         bundle, notes = _prepare(ir1, known, review_context, reviews)
         gaps, _ = task_memory.context_losses(ir1, bundle.usage)

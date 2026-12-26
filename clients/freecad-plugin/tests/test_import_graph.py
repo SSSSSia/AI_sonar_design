@@ -93,3 +93,49 @@ def test_all_sonarlink_modules_import(fake_freecad_env):
     assert names, "sonarlink 包为空？"
     for name in names:
         importlib.import_module(name)
+
+
+def test_old_tune_or_wrong_document_cannot_execute_edit(fake_freecad_env, monkeypatch):
+    from unittest.mock import Mock
+    from sonarlink.ui import panel
+
+    worker, execute = Mock(), Mock(return_value={"ok": True})
+    obj = types.SimpleNamespace(_worker=worker, _tune_id="new", _round_no=2,
+                                _latest_version=3, _append_note=lambda *_: None)
+    doc = types.SimpleNamespace(Name="SonarModel")
+    monkeypatch.setattr(panel.FreeCAD, "ActiveDocument", doc, raising=False)
+    monkeypatch.setattr(panel.executor, "execute_edit", execute)
+    call = dict(tune_id="new", round_no=2, call_id=9, name="execute_edit_code", args={"code": "edit"})
+    panel.AgentPanel._on_tool_call(obj, {**call, "tune_id": "old"})
+    panel.AgentPanel._on_tool_call(obj, {**call, "round_no": 1})
+    doc.Name = "Unrelated"
+    panel.AgentPanel._on_tool_call(obj, call)
+    execute.assert_not_called()
+    doc.Name = "SonarModel"
+    panel.AgentPanel._on_tool_call(obj, call)
+    execute.assert_called_once_with("edit")
+
+
+def test_download_verifies_step_before_import(fake_freecad_env, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from unittest.mock import Mock
+    from sonarlink.ui import panel
+
+    client = Mock()
+    ctx = {"step_url": "mock", "sha256": hashlib.sha256(b"valid").hexdigest(), "version": 7}
+    client.get_context.return_value = ctx
+    obj = types.SimpleNamespace(_tune_id="t", _client=client, _latest_version=None,
+                                _append_note=lambda *_: None, _update_tune_status=lambda *_: None)
+    monkeypatch.setattr(panel.FreeCAD, "listDocuments", lambda: {}, raising=False)
+    monkeypatch.setattr(panel.QtWidgets, "QMessageBox", Mock(), raising=False)
+    importer = Mock(return_value="SonarModel")
+    monkeypatch.setattr(panel.executor, "import_step", importer)
+    client.download_to.side_effect = lambda _, dest: Path(dest).write_bytes(b"wrong")
+    assert not panel.AgentPanel._pull_model(obj)
+    importer.assert_not_called()
+    assert obj._latest_version is None
+    client.download_to.side_effect = lambda _, dest: Path(dest).write_bytes(b"valid")
+    assert panel.AgentPanel._pull_model(obj)
+    importer.assert_called_once()
+    assert obj._latest_version == 7 and not Path(importer.call_args.args[0]).exists()

@@ -8,7 +8,7 @@ import { UploadOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import {
   deleteDocument, getBuildTask, listBases, listDocuments, startBuild, startExtract,
-  removeBaseDocs, addBaseDocs, chunkDocument, getTask,
+  removeBaseDocs, addBaseDocs, chunkDocument, getTask, listCleanupJobs, retryCleanup,
   type KbBase, type KbDocument,
 } from '../../api/kb'
 import { errText } from '../../api/client'
@@ -25,14 +25,7 @@ const STATUS_META: Record<string, { color: string; text: string }> = {
   failed: { color: 'error', text: '失败' },
 }
 
-/** 级联清理结果 → 人话（true/数量=已清；skipped=未启用；其余为后端 failed: 字符串）。 */
-function cleanupPart(label: string, v: unknown): string {
-  if (v === true) return `${label}已清理`
-  if (typeof v === 'number') return `${label}已清理 ${v} 项`
-  if (v === false || v == null) return `${label}未执行`
-  if (v === 'skipped') return `${label}未启用，跳过`
-  return `${label}清理失败（已记录日志）`
-}
+const cleanupLabels = { minio: '原件', vectors: '向量索引', graph: '图谱引用' }
 
 /** 文档行「所属库」标签（多归属 Tag 列表；PHASE-006 多对多）。 */
 export function BaseTags({ doc, bases }: { doc: KbDocument; bases?: KbBase[] }) {
@@ -74,6 +67,10 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
   const submitting = useRef(false)
   const [confirmation, setConfirmation] = useState<DocumentAction | null>(null)
   const [buildTaskId, setBuildTaskId] = useState<string | null>(null)
+  const [retrying, setRetrying] = useState('')
+  const cleanupQuery = useQuery({
+    queryKey: ['kb-cleanup'], queryFn: listCleanupJobs, enabled: admin && !!pool,
+  })
 
   const docsQuery = useQuery({
     queryKey: ['kb-docs', baseId ?? (unassigned ? 'unassigned' : 'all')],
@@ -85,7 +82,7 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
   const bases: KbBase[] = basesQuery.data?.bases ?? []
 
   function refresh() {
-    for (const key of ['kb-docs','kb-bases','kb-graph','kb-status','kb-ex']) {
+    for (const key of ['kb-docs','kb-bases','kb-graph','kb-status','kb-ex','kb-cleanup']) {
       void queryClient.invalidateQueries({queryKey:[key]})
     }
     void queryClient.invalidateQueries({queryKey:['kb-search'],refetchType:'none'})
@@ -203,14 +200,32 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
   async function remove(doc: KbDocument) {
     try {
       const r = await deleteDocument(doc.doc_id)
-      const c = r.cleanup ?? {}
-      modal.info({
-        title: `已删除 ${doc.filename}`,
-        content: `已同步清理：${cleanupPart('原件', c.minio)} · ${cleanupPart('向量索引', c.vectors)} · ${cleanupPart('图谱引用', c.graph)}`,
-      })
-      refresh()
+      if (r.remaining?.length === 0) {
+        message.success(r.cleanup.minio === 'shared' ? '文档已删除，其他文档仍在使用的原件已保留。' : '文档及关联索引已清理。')
+      } else {
+        modal.warning({
+          title: `已移除文档，仍需核对清理结果`,
+          content: `${doc.filename} 的${r.remaining?.map(step => cleanupLabels[step]).join('、') || '关联资源'}尚未确认清理完成。请前往「文档池」查看并重试。`,
+        })
+      }
     } catch (e) {
       message.error('删除失败：' + errText(e, 120))
+    } finally {
+      refresh()
+    }
+  }
+
+  async function retryDocumentCleanup(docId: string) {
+    setRetrying(docId)
+    try {
+      const result = await retryCleanup(docId)
+      if (result.remaining.length === 0) message.success('已完成清理。')
+      else message.warning('仍有资源待清理，请检查相关服务后重试。')
+    } catch (e) {
+      message.error('清理未确认：' + errText(e, 120))
+    } finally {
+      setRetrying('')
+      refresh()
     }
   }
 
@@ -287,6 +302,22 @@ export function DocumentsTab({ baseId, pool }: { baseId?: string; pool?: boolean
 
   return (
     <Card size="small" styles={{body:{padding:0}}}>
+      {admin && pool && cleanupQuery.isError &&
+        <Alert type="warning" showIcon message="暂时无法核对待清理文档"
+          action={<Button size="small" onClick={() => void cleanupQuery.refetch()}>刷新</Button>} />}
+      {admin && pool && !!cleanupQuery.data?.pending.length &&
+        <Alert type="warning" showIcon message="已删除的文档仍有资源待清理"
+          description={cleanupQuery.data.pending.map(job => (
+            <div key={job.doc_id} style={{display:'flex', gap:12, alignItems:'center', marginTop:6}}>
+              <span style={{overflowWrap:'anywhere', flex:1}}>
+                {job.filename} · {job.remaining.map(step => cleanupLabels[step]).join('、')} · 已尝试 {job.attempts} 次
+              </span>
+              <Popconfirm title="重试清理剩余资源？" description={job.filename} okText="确认重试" cancelText="取消"
+                onConfirm={() => retryDocumentCleanup(job.doc_id)}>
+                <Button size="small" loading={retrying === job.doc_id} disabled={!!retrying}>重试清理</Button>
+              </Popconfirm>
+            </div>
+          ))} />}
       <div style={{ display:'flex', alignItems:'center', flexWrap:'wrap', gap:10, padding:14 }}>
         {pool && <Select style={{width:135}} value={unassigned?'new':'all'} onChange={v=>setUnassigned(v==='new')}
           options={[{label:'全部文档',value:'all'},{label:'未归库',value:'new'}]} />}
